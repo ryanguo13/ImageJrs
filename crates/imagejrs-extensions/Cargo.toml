@@ -1,0 +1,17 @@
+[package]
+name = "imagejrs-extensions"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+
+[[bin]]
+name = "imagejrs-extension-host"
+path = "src/main.rs"
+
+[dependencies]
+imagejrs-core = { path = "../imagejrs-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+
+[dev-dependencies]
+tempfile = "3.27"

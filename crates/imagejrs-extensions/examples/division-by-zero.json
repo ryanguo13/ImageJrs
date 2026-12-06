@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "protocol": "imagejrs.roi-measurement.v1",
+  "id": "division-by-zero",
+  "program": [
+    { "op": "load", "field": "mean" },
+    { "op": "constant", "value": 0 },
+    { "op": "divide" }
+  ]
+}

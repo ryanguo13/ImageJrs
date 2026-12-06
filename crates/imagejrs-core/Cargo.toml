@@ -1,0 +1,12 @@
+[package]
+name = "imagejrs-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png"] }
+tiff = "0.11.3"
+
+[lib]
+path = "src/lib.rs"

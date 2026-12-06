@@ -1,0 +1,40 @@
+{
+  "runtime": {
+    "name": "ij154-win-java8.zip",
+    "url": "https://wsr.imagej.net/distros/win/ij154-win-java8.zip",
+    "bytes": 50035350,
+    "sha256": "32b05356d3a7906e10ca91491c2be06bfe0397c9e7a3d3b52fdad9e3ef48276c",
+    "version": "1.54g99",
+    "jar_sha256": "7355280ff692d343293af1043dd45d437291f4572e3cf3167990a85eab59ac2e"
+  },
+  "stack_zip": {
+    "name": "t1-head.zip",
+    "url": "https://imagej.net/ij/images/t1-head.zip",
+    "bytes": 2556794,
+    "sha256": "642bb5df4a2ee10e9cce7584bd642df66eee014eb25df1a5a1050c6611eaa156"
+  },
+  "stack": {
+    "name": "t1-head.tif",
+    "bytes": 16933226,
+    "sha256": "cd5a29a31db1fd0f068073e9daf1f27f462ffa27f865ce558da672e9e712ce5d",
+    "shape": [256, 256, 129, 16],
+    "slice": 65
+  },
+  "gel": {
+    "name": "gel.gif",
+    "url": "https://imagej.net/ij/images/gel.gif",
+    "bytes": 89834,
+    "sha256": "96029784ee6b768150956e0f42b797bfa97e52d090ed96f6a638cf81110b1ee5",
+    "shape": [276, 467, 1, 8]
+  },
+  "adapted": {
+    "name": "t1-head-slice065-u16.tif",
+    "bytes": 131194,
+    "sha256": "9c33ebe788080561d24ebedab57b19bb79578723ddd6455d673ffb4c967c2299",
+    "raw_u16le_sha256": "98d527c9fb2a0a2580ebb7be8f75edab5b9fbfd9e3273ee51d22908b9fd7ba22"
+  },
+  "roi": {"x0": 65, "y0": 91, "x1": 97, "y1": 107},
+  "t1_stats": [512, 60110, 117.40234375],
+  "t1_intensity_control_mean": 334.8046875,
+  "gel_stats": [512, 73116, 142.8046875]
+}

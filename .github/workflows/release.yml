@@ -1,0 +1,52 @@
+name: Internal Beta candidate archives
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            platform: windows
+            arch: x86_64
+          - os: ubuntu-24.04
+            platform: linux
+            arch: x86_64
+          - os: macos-26
+            platform: macos
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13.14'
+      - name: Install Linux window-system development libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libwayland-dev libxkbcommon-dev libx11-dev
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --workspace --release --locked
+      - name: Assemble portable candidate
+        run: python scripts/release/package.py package --toolchain 1.100.0 --platform ${{ matrix.platform }} --arch ${{ matrix.arch }}
+      - name: Verify archive and replay batch example
+        shell: bash
+        run: |
+          archive=$(find target/release -maxdepth 1 -type f \( -name '*.zip' -o -name '*.tar.gz' \) -print -quit)
+          test -n "$archive"
+          python scripts/release/package.py verify --run-cli "$archive"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: imagejrs-${{ matrix.platform }}-${{ matrix.arch }}
+          path: target/release/imagejrs-0.1.0-${{ matrix.platform }}-${{ matrix.arch }}.*
+          if-no-files-found: error

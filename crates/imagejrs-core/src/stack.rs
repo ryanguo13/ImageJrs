@@ -1,0 +1,1305 @@
+use crate::{raster::checked_pixels, ImageError, Plane, Samples};
+use ::tiff::{
+    decoder::{ifd::Value, Decoder, DecodingResult},
+    encoder::{
+        colortype::{ColorType as EncoderColor, Gray16, Gray32Float, Gray8, RGB8},
+        Rational, TiffEncoder,
+    },
+    tags::Tag,
+    ColorType, TiffError,
+};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, File},
+    io::{BufReader, Read, Seek, Write},
+    ops::Range,
+    path::Path,
+};
+
+pub(crate) const MAX_DECODED_BYTES: u64 = 768 * 1024 * 1024;
+pub(crate) const MAX_PLANES: usize = 4096;
+const PARALLEL_THRESHOLD: usize = 65_536;
+const MAX_FAST_FILE_BYTES: u64 = MAX_DECODED_BYTES + 16 * 1024 * 1024;
+const MAX_IFD_ENTRIES: usize = 256;
+
+const TYPE_BYTE: u16 = 1;
+const TYPE_ASCII: u16 = 2;
+const TYPE_SHORT: u16 = 3;
+const TYPE_LONG: u16 = 4;
+const TYPE_RATIONAL: u16 = 5;
+
+const TAG_NEW_SUBFILE_TYPE: u16 = 254;
+const TAG_WIDTH: u16 = 256;
+const TAG_HEIGHT: u16 = 257;
+const TAG_BITS_PER_SAMPLE: u16 = 258;
+const TAG_COMPRESSION: u16 = 259;
+const TAG_PHOTOMETRIC: u16 = 262;
+const TAG_FILL_ORDER: u16 = 266;
+const TAG_IMAGE_DESCRIPTION: u16 = 270;
+const TAG_STRIP_OFFSETS: u16 = 273;
+const TAG_ORIENTATION: u16 = 274;
+const TAG_SAMPLES_PER_PIXEL: u16 = 277;
+const TAG_ROWS_PER_STRIP: u16 = 278;
+const TAG_STRIP_BYTE_COUNTS: u16 = 279;
+const TAG_X_RESOLUTION: u16 = 282;
+const TAG_Y_RESOLUTION: u16 = 283;
+const TAG_PLANAR_CONFIGURATION: u16 = 284;
+const TAG_RESOLUTION_UNIT: u16 = 296;
+const TAG_PREDICTOR: u16 = 317;
+const TAG_TILE_WIDTH: u16 = 322;
+const TAG_TILE_LENGTH: u16 = 323;
+const TAG_TILE_OFFSETS: u16 = 324;
+const TAG_TILE_BYTE_COUNTS: u16 = 325;
+const TAG_EXTRA_SAMPLES: u16 = 338;
+const TAG_SAMPLE_FORMAT: u16 = 339;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Axes {
+    pub channels: usize,
+    pub slices: usize,
+    pub frames: usize,
+}
+
+#[derive(Debug)]
+pub struct Stack {
+    planes: Vec<Plane>,
+    pub axes: Axes,
+    pub spacing: Option<f64>,
+    pub unit: Option<String>,
+    pub display_range: Option<(u16, u16)>,
+    pub calibration: Option<Calibration>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Calibration {
+    pub pixels_per_unit_x: (u32, u32),
+    pub pixels_per_unit_y: (u32, u32),
+    pub unit: String,
+}
+
+impl Calibration {
+    pub fn pixel_size(&self) -> (f64, f64) {
+        let (x_num, x_den) = self.pixels_per_unit_x;
+        let (y_num, y_den) = self.pixels_per_unit_y;
+        (
+            f64::from(x_den) / f64::from(x_num),
+            f64::from(y_den) / f64::from(y_num),
+        )
+    }
+
+    pub fn pixel_area(&self) -> f64 {
+        let (x, y) = self.pixel_size();
+        x * y
+    }
+}
+
+impl Stack {
+    pub fn from_plane(plane: Plane) -> Self {
+        Self::from_frames(vec![plane])
+    }
+
+    pub(crate) fn from_frames(planes: Vec<Plane>) -> Self {
+        Self {
+            axes: Axes {
+                channels: 1,
+                slices: 1,
+                frames: planes.len(),
+            },
+            planes,
+            spacing: None,
+            unit: None,
+            display_range: None,
+            calibration: None,
+        }
+    }
+
+    pub fn plane(&self, channel: usize, slice: usize, frame: usize) -> Option<&Plane> {
+        self.index(channel, slice, frame)
+            .and_then(|index| self.planes.get(index))
+    }
+
+    pub fn index(&self, channel: usize, slice: usize, frame: usize) -> Option<usize> {
+        let axes = self.axes;
+        if channel >= axes.channels || slice >= axes.slices || frame >= axes.frames {
+            return None;
+        }
+        Some(channel + slice * axes.channels + frame * axes.channels * axes.slices)
+    }
+
+    pub fn planes(&self) -> &[Plane] {
+        &self.planes
+    }
+
+    pub fn replace_plane(&mut self, index: usize, replacement: Plane) -> Option<Plane> {
+        self.planes
+            .get_mut(index)
+            .map(|plane| std::mem::replace(plane, replacement))
+    }
+
+    pub fn maximum_projection(&self, channel: usize, frame: usize) -> Option<Plane> {
+        let first = self.plane(channel, 0, frame)?;
+        if self.axes.slices <= 1 {
+            return Some(first.clone());
+        }
+        let mut sources = Vec::with_capacity(self.axes.slices - 1);
+        let expected_len = sample_len(&first.samples);
+        let expected_label = first.samples.label();
+        let mut uniform_len = true;
+        for slice in 1..self.axes.slices {
+            let plane = self.plane(channel, slice, frame)?;
+            if plane.samples.label() != expected_label {
+                return None;
+            }
+            uniform_len &= sample_len(&plane.samples) == expected_len;
+            sources.push(plane);
+        }
+        let mut maximum = first.clone();
+        if !uniform_len {
+            for plane in sources {
+                combine(&mut maximum, plane).ok()?;
+            }
+            return Some(maximum);
+        }
+
+        let pixel_count = first.width as usize * first.height as usize;
+        let workers = worker_count(pixel_count, pixel_count);
+        let chunk_pixels = pixel_count.div_ceil(workers);
+        match &mut maximum.samples {
+            Samples::Gray16(max) => {
+                let slices: Vec<&[u16]> = sources
+                    .iter()
+                    .map(|plane| match &plane.samples {
+                        Samples::Gray16(values) => values.as_slice(),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                reduce_chunks(max, workers, chunk_pixels, &slices, &max_slice_ord);
+            }
+            Samples::Gray8(max) => {
+                let slices: Vec<&[u8]> = sources
+                    .iter()
+                    .map(|plane| match &plane.samples {
+                        Samples::Gray8(values) => values.as_slice(),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                reduce_chunks(max, workers, chunk_pixels, &slices, &max_slice_ord);
+            }
+            Samples::Rgb8(max) => {
+                let slices: Vec<&[u8]> = sources
+                    .iter()
+                    .map(|plane| match &plane.samples {
+                        Samples::Rgb8(values) => values.as_slice(),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                reduce_chunks(max, workers, chunk_pixels * 3, &slices, &max_slice_ord);
+            }
+            Samples::Gray32(max) => {
+                let slices: Vec<&[f32]> = sources
+                    .iter()
+                    .map(|plane| match &plane.samples {
+                        Samples::Gray32(values) => values.as_slice(),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                reduce_chunks(max, workers, chunk_pixels, &slices, &max_slice_f32);
+            }
+        }
+        Some(maximum)
+    }
+}
+
+fn worker_count(pixel_count: usize, units: usize) -> usize {
+    if pixel_count < PARALLEL_THRESHOLD || units <= 1 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(units)
+        .max(1)
+}
+
+fn sample_len(samples: &Samples) -> usize {
+    match samples {
+        Samples::Gray8(values) | Samples::Rgb8(values) => values.len(),
+        Samples::Gray16(values) => values.len(),
+        Samples::Gray32(values) => values.len(),
+    }
+}
+
+fn max_slice_ord<T: Ord + Copy>(dst: &mut [T], src: &[T]) {
+    for (max, &sample) in dst.iter_mut().zip(src) {
+        *max = (*max).max(sample);
+    }
+}
+
+fn max_slice_f32(dst: &mut [f32], src: &[f32]) {
+    for (max, &sample) in dst.iter_mut().zip(src) {
+        *max = (*max).max(sample);
+    }
+}
+
+fn reduce_chunks<T: Send + Sync>(
+    dst: &mut [T],
+    workers: usize,
+    chunk_elems: usize,
+    slices: &[&[T]],
+    reduce: &(impl Fn(&mut [T], &[T]) + Sync),
+) {
+    if dst.is_empty() || slices.is_empty() {
+        return;
+    }
+    if workers <= 1 || chunk_elems == 0 {
+        for &src in slices {
+            reduce(dst, src);
+        }
+        return;
+    }
+    std::thread::scope(|scope| {
+        let mut chunks = dst.chunks_mut(chunk_elems).enumerate();
+        let first = chunks.next();
+        for (chunk_idx, dst_chunk) in chunks {
+            let start = chunk_idx * chunk_elems;
+            let end = start + dst_chunk.len();
+            scope.spawn(move || {
+                for &src in slices {
+                    reduce(dst_chunk, &src[start..end]);
+                }
+            });
+        }
+        if let Some((chunk_idx, dst_chunk)) = first {
+            let start = chunk_idx * chunk_elems;
+            let end = start + dst_chunk.len();
+            for &src in slices {
+                reduce(dst_chunk, &src[start..end]);
+            }
+        }
+    });
+}
+
+fn combine(maximum: &mut Plane, plane: &Plane) -> Result<(), ImageError> {
+    match (&mut maximum.samples, &plane.samples) {
+        (Samples::Gray16(max), Samples::Gray16(next)) => {
+            let len = max.len().min(next.len());
+            let workers = worker_count(len, len);
+            reduce_chunks(
+                &mut max[..len],
+                workers,
+                len.div_ceil(workers),
+                &[&next[..len]],
+                &max_slice_ord,
+            );
+        }
+        (Samples::Gray8(max), Samples::Gray8(next)) => {
+            let len = max.len().min(next.len());
+            let workers = worker_count(len, len);
+            reduce_chunks(
+                &mut max[..len],
+                workers,
+                len.div_ceil(workers),
+                &[&next[..len]],
+                &max_slice_ord,
+            );
+        }
+        (Samples::Rgb8(max), Samples::Rgb8(next)) => {
+            let len = max.len().min(next.len());
+            let pixels = len / 3;
+            let workers = worker_count(pixels, pixels);
+            let chunk_elems = pixels.div_ceil(workers) * 3;
+            reduce_chunks(
+                &mut max[..len],
+                workers,
+                chunk_elems,
+                &[&next[..len]],
+                &max_slice_ord,
+            );
+        }
+        (Samples::Gray32(max), Samples::Gray32(next)) => {
+            let len = max.len().min(next.len());
+            let workers = worker_count(len, len);
+            reduce_chunks(
+                &mut max[..len],
+                workers,
+                len.div_ceil(workers),
+                &[&next[..len]],
+                &max_slice_f32,
+            );
+        }
+        _ => {
+            return Err(ImageError::Unsupported(
+                "stack directories have different sample types".into(),
+            ))
+        }
+    }
+    Ok(())
+}
+
+type TiffDecoder = Decoder<BufReader<File>>;
+
+fn decoder_error(error: TiffError) -> ImageError {
+    match error {
+        TiffError::UnsupportedError(error) => ImageError::Unsupported(error.to_string()),
+        TiffError::LimitsExceeded => ImageError::ResourceLimit(error.to_string()),
+        _ => ImageError::Corrupt(error.to_string()),
+    }
+}
+
+fn decoder(path: &Path) -> Result<TiffDecoder, ImageError> {
+    let io_error = |source| ImageError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    if !fs::metadata(path).map_err(io_error)?.is_file() {
+        return Err(ImageError::Unsupported("expected a regular file".into()));
+    }
+    let input = BufReader::with_capacity(64 * 1024, File::open(path).map_err(io_error)?);
+    Decoder::new(input).map_err(decoder_error)
+}
+
+fn read_plane(
+    decoder: &mut TiffDecoder,
+    expected: Option<(u32, u32)>,
+) -> Result<Plane, ImageError> {
+    let (width, height) = decoder.dimensions().map_err(decoder_error)?;
+    let count = checked_pixels(width, height)?;
+    if expected.is_some_and(|expected| expected != (width, height)) {
+        return Err(ImageError::Unsupported(
+            "stack directories have different dimensions".into(),
+        ));
+    }
+    if decoder
+        .find_tag_unsigned::<u16>(Tag::Orientation)
+        .map_err(decoder_error)?
+        .unwrap_or(1)
+        != 1
+    {
+        return Err(ImageError::Unsupported(
+            "TIFF requires top-left orientation".into(),
+        ));
+    }
+    let color = decoder.colortype().map_err(decoder_error)?;
+    let samples = match (color, decoder.read_image().map_err(decoder_error)?) {
+        (ColorType::Gray(8), DecodingResult::U8(values)) if values.len() == count => {
+            Samples::Gray8(values)
+        }
+        (ColorType::Gray(16), DecodingResult::U16(values)) if values.len() == count => {
+            Samples::Gray16(values)
+        }
+        (ColorType::Gray(32), DecodingResult::F32(values)) if values.len() == count => {
+            Samples::Gray32(values)
+        }
+        (ColorType::RGB(8), DecodingResult::U8(values)) if values.len() == count * 3 => {
+            Samples::Rgb8(values)
+        }
+        _ => {
+            return Err(ImageError::Unsupported(
+                "expected 8/16-bit unsigned grayscale, float32 grayscale or RGB8".into(),
+            ))
+        }
+    };
+    Ok(Plane {
+        width,
+        height,
+        samples,
+    })
+}
+
+fn description(decoder: &mut TiffDecoder) -> BTreeMap<String, String> {
+    let Ok(description) = decoder.get_tag_ascii_string(Tag::ImageDescription) else {
+        return BTreeMap::new();
+    };
+    parse_imagej_description(&description)
+}
+
+fn parse_imagej_description(description: &str) -> BTreeMap<String, String> {
+    if !description.starts_with("ImageJ=") {
+        return BTreeMap::new();
+    }
+    description
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.into(), value.trim_matches('\0').into()))
+        .collect()
+}
+
+fn calibration(
+    decoder: &mut TiffDecoder,
+    metadata: &BTreeMap<String, String>,
+) -> Option<Calibration> {
+    let unit = match decoder
+        .find_tag_unsigned::<u16>(Tag::ResolutionUnit)
+        .ok()
+        .flatten()
+    {
+        Some(2) => "inch".to_string(),
+        Some(3) => "cm".to_string(),
+        _ => metadata.get("unit")?.clone(),
+    };
+    let mut ratio = |tag| match decoder.get_tag(tag).ok()? {
+        Value::Rational(number, denominator) if number > 0 && denominator > 0 => {
+            Some((number, denominator))
+        }
+        _ => None,
+    };
+    Some(Calibration {
+        pixels_per_unit_x: ratio(Tag::XResolution)?,
+        pixels_per_unit_y: ratio(Tag::YResolution)?,
+        unit,
+    })
+}
+
+fn axes(metadata: &BTreeMap<String, String>, count: usize) -> Result<Axes, ImageError> {
+    let read = |key, default| {
+        metadata.get(key).map_or(Ok(default), |value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|&number| number > 0)
+                .ok_or_else(|| ImageError::Corrupt(format!("invalid ImageJ {key} value")))
+        })
+    };
+    let channels = read("channels", 1)?;
+    let frames = read("frames", 1)?;
+    let slots = channels
+        .checked_mul(frames)
+        .filter(|&value| value <= count)
+        .ok_or_else(|| ImageError::Corrupt("invalid ImageJ channel/frame dimensions".into()))?;
+    let slices = read("slices", count / slots)?;
+    if read("images", count)? != count || slices.checked_mul(slots) != Some(count) {
+        return Err(ImageError::Unsupported(
+            "ImageJ dimensions do not match TIFF directories".into(),
+        ));
+    }
+    Ok(Axes {
+        channels,
+        slices,
+        frames,
+    })
+}
+
+/// Decode a regular IFD sequence in ImageJ's channel-fastest C/Z/T order.
+pub fn open_u16_stack(path: &Path) -> Result<Stack, ImageError> {
+    let stack = open_tiff_stack(path)?;
+    if stack.planes[0].gray16().is_none() {
+        return Err(ImageError::Unsupported(
+            "stack requires unsigned 16-bit grayscale".into(),
+        ));
+    }
+    Ok(stack)
+}
+
+pub(crate) fn open_tiff_stack(path: &Path) -> Result<Stack, ImageError> {
+    if let Some(stack) = try_open_fast_tiff_stack(path)? {
+        return Ok(stack);
+    }
+    let mut decoder = decoder(path)?;
+    let metadata = description(&mut decoder);
+    let calibration = calibration(&mut decoder, &metadata);
+    let first = read_plane(&mut decoder, None)?;
+    let dimensions = (first.width, first.height);
+    let bytes_per_plane =
+        u64::from(first.width) * u64::from(first.height) * first.samples.bytes_per_pixel();
+    let kind = first.samples.label();
+    let mut planes = vec![first];
+    while decoder.more_images() {
+        if planes.len() >= MAX_PLANES
+            || bytes_per_plane * (planes.len() as u64 + 1) > MAX_DECODED_BYTES
+        {
+            return Err(ImageError::ResourceLimit(
+                "decoded stack limit reached".into(),
+            ));
+        }
+        decoder.next_image().map_err(decoder_error)?;
+        let plane = read_plane(&mut decoder, Some(dimensions))?;
+        if plane.samples.label() != kind {
+            return Err(ImageError::Unsupported(
+                "stack directories have different sample types".into(),
+            ));
+        }
+        planes.push(plane);
+    }
+    let axes = axes(&metadata, planes.len())?;
+    Ok(build_stack(planes, axes, &metadata, calibration))
+}
+
+fn build_stack(
+    planes: Vec<Plane>,
+    axes: Axes,
+    metadata: &BTreeMap<String, String>,
+    calibration: Option<Calibration>,
+) -> Stack {
+    let numeric = |key| {
+        metadata
+            .get(key)
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite())
+    };
+    let display_level = |key| {
+        numeric(key)
+            .filter(|value| (0.0..=65535.0).contains(value))
+            .map(|value| value.round() as u16)
+    };
+    Stack {
+        planes,
+        axes,
+        spacing: numeric("spacing").filter(|&spacing| spacing > 0.0),
+        unit: metadata.get("unit").cloned(),
+        display_range: display_level("min")
+            .zip(display_level("max"))
+            .filter(|(min, max)| min < max),
+        calibration,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Endian {
+    Little,
+    Big,
+}
+
+impl Endian {
+    fn u16(self, bytes: [u8; 2]) -> u16 {
+        match self {
+            Self::Little => u16::from_le_bytes(bytes),
+            Self::Big => u16::from_be_bytes(bytes),
+        }
+    }
+
+    fn u32(self, bytes: [u8; 4]) -> u32 {
+        match self {
+            Self::Little => u32::from_le_bytes(bytes),
+            Self::Big => u32::from_be_bytes(bytes),
+        }
+    }
+
+    fn f32(self, bytes: [u8; 4]) -> f32 {
+        match self {
+            Self::Little => f32::from_le_bytes(bytes),
+            Self::Big => f32::from_be_bytes(bytes),
+        }
+    }
+
+    fn u16_at(self, bytes: &[u8], offset: usize) -> Option<u16> {
+        let slice = bytes.get(offset..offset.checked_add(2)?)?;
+        Some(self.u16([slice[0], slice[1]]))
+    }
+
+    fn u32_at(self, bytes: &[u8], offset: usize) -> Option<u32> {
+        let slice = bytes.get(offset..offset.checked_add(4)?)?;
+        Some(self.u32([slice[0], slice[1], slice[2], slice[3]]))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastSampleKind {
+    Gray8,
+    Gray16,
+    Gray32,
+}
+
+impl FastSampleKind {
+    fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Gray8 => 1,
+            Self::Gray16 => 2,
+            Self::Gray32 => 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RawIfdEntry {
+    tag: u16,
+    field_type: u16,
+    count: u32,
+    raw: [u8; 4],
+}
+
+impl RawIfdEntry {
+    fn parse(endian: Endian, bytes: &[u8]) -> Self {
+        Self {
+            tag: endian.u16([bytes[0], bytes[1]]),
+            field_type: endian.u16([bytes[2], bytes[3]]),
+            count: endian.u32([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            raw: [bytes[8], bytes[9], bytes[10], bytes[11]],
+        }
+    }
+
+    fn scalar_u32(self, endian: Endian) -> Option<u32> {
+        if self.count != 1 {
+            return None;
+        }
+        match self.field_type {
+            TYPE_BYTE => Some(u32::from(self.raw[0])),
+            TYPE_SHORT => Some(u32::from(endian.u16([self.raw[0], self.raw[1]]))),
+            TYPE_LONG => Some(endian.u32(self.raw)),
+            _ => None,
+        }
+    }
+
+    fn strip_table<'a>(
+        &'a self,
+        bytes: &'a [u8],
+        endian: Endian,
+        expected_count: u32,
+    ) -> Option<(&'a [u8], usize)> {
+        if self.count != expected_count {
+            return None;
+        }
+        let elem_size = match self.field_type {
+            TYPE_SHORT => 2usize,
+            TYPE_LONG => 4usize,
+            _ => return None,
+        };
+        let byte_len = (expected_count as usize).checked_mul(elem_size)?;
+        if byte_len <= 4 {
+            return Some((&self.raw[..byte_len], elem_size));
+        }
+        let offset = endian.u32(self.raw) as usize;
+        let end = offset.checked_add(byte_len)?;
+        Some((bytes.get(offset..end)?, elem_size))
+    }
+}
+
+enum StripLayout {
+    Contiguous(Range<usize>),
+    Scattered(Vec<Range<usize>>),
+}
+
+struct FastPlaneSpec {
+    width: u32,
+    height: u32,
+    kind: FastSampleKind,
+    strips: StripLayout,
+}
+
+fn read_strip_value(endian: Endian, slice: &[u8], index: usize, elem_size: usize) -> Option<usize> {
+    let offset = index * elem_size;
+    match elem_size {
+        2 => Some(usize::from(endian.u16([slice[offset], slice[offset + 1]]))),
+        4 => Some(endian.u32([
+            slice[offset],
+            slice[offset + 1],
+            slice[offset + 2],
+            slice[offset + 3],
+        ]) as usize),
+        _ => None,
+    }
+}
+
+fn parse_strip_layout(
+    bytes: &[u8],
+    endian: Endian,
+    offsets: &RawIfdEntry,
+    counts: &RawIfdEntry,
+    dims: (u32, u32),
+    rows_per_strip: u32,
+    bytes_per_pixel: usize,
+) -> Option<StripLayout> {
+    let (width, height) = dims;
+    let strip_count = height.div_ceil(rows_per_strip);
+    let (off_bytes, off_size) = offsets.strip_table(bytes, endian, strip_count)?;
+    let (cnt_bytes, cnt_size) = counts.strip_table(bytes, endian, strip_count)?;
+
+    let mut rows_remaining = height;
+    let mut contiguous: Option<Range<usize>> = None;
+    let mut scattered: Option<Vec<Range<usize>>> = None;
+
+    for strip_idx in 0..strip_count as usize {
+        let rows = rows_remaining.min(rows_per_strip);
+        rows_remaining -= rows;
+        let expected = (width as usize)
+            .checked_mul(rows as usize)?
+            .checked_mul(bytes_per_pixel)?;
+        let start = read_strip_value(endian, off_bytes, strip_idx, off_size)?;
+        let count = read_strip_value(endian, cnt_bytes, strip_idx, cnt_size)?;
+        if count != expected {
+            return None;
+        }
+        let end = start.checked_add(expected)?;
+        if end > bytes.len() {
+            return None;
+        }
+        let range = start..end;
+        if let Some(ranges) = &mut scattered {
+            if let Some(last) = ranges.last_mut() {
+                if last.end == range.start {
+                    last.end = range.end;
+                    continue;
+                }
+            }
+            ranges.push(range);
+        } else if let Some(prev) = &mut contiguous {
+            if prev.end == range.start {
+                prev.end = range.end;
+            } else {
+                let mut vec = Vec::with_capacity(strip_count as usize);
+                vec.push(prev.clone());
+                vec.push(range);
+                contiguous = None;
+                scattered = Some(vec);
+            }
+        } else {
+            contiguous = Some(range);
+        }
+    }
+
+    if let Some(ranges) = scattered {
+        Some(StripLayout::Scattered(ranges))
+    } else {
+        contiguous.map(StripLayout::Contiguous)
+    }
+}
+
+fn fast_description(
+    bytes: &[u8],
+    endian: Endian,
+    entry: Option<RawIfdEntry>,
+) -> BTreeMap<String, String> {
+    let Some(entry) = entry else {
+        return BTreeMap::new();
+    };
+    if entry.field_type != TYPE_ASCII || entry.count <= 4 {
+        return BTreeMap::new();
+    }
+    let offset = endian.u32(entry.raw) as usize;
+    let Some(end) = offset.checked_add(entry.count as usize) else {
+        return BTreeMap::new();
+    };
+    let Some(raw) = bytes.get(offset..end) else {
+        return BTreeMap::new();
+    };
+    let trimmed = raw.split(|&byte| byte == 0).next().unwrap_or(raw);
+    let Ok(text) = std::str::from_utf8(trimmed) else {
+        return BTreeMap::new();
+    };
+    parse_imagej_description(text)
+}
+
+fn fast_calibration(
+    bytes: &[u8],
+    endian: Endian,
+    metadata: &BTreeMap<String, String>,
+    resolution_unit: Option<RawIfdEntry>,
+    x_resolution: Option<RawIfdEntry>,
+    y_resolution: Option<RawIfdEntry>,
+) -> Option<Calibration> {
+    let unit = match resolution_unit
+        .and_then(|entry| entry.scalar_u32(endian))
+        .and_then(|value| u16::try_from(value).ok())
+    {
+        Some(2) => "inch".to_string(),
+        Some(3) => "cm".to_string(),
+        _ => metadata.get("unit")?.clone(),
+    };
+    let ratio = |entry: Option<RawIfdEntry>| -> Option<(u32, u32)> {
+        let entry = entry?;
+        if entry.field_type != TYPE_RATIONAL || entry.count != 1 {
+            return None;
+        }
+        let offset = endian.u32(entry.raw) as usize;
+        let num = endian.u32_at(bytes, offset)?;
+        let den = endian.u32_at(bytes, offset.checked_add(4)?)?;
+        (num > 0 && den > 0).then_some((num, den))
+    };
+    Some(Calibration {
+        pixels_per_unit_x: ratio(x_resolution)?,
+        pixels_per_unit_y: ratio(y_resolution)?,
+        unit,
+    })
+}
+
+fn decode_fast_plane(
+    bytes: &[u8],
+    endian: Endian,
+    spec: &FastPlaneSpec,
+) -> Result<Plane, ImageError> {
+    let pixel_count = spec.width as usize * spec.height as usize;
+    let samples = match spec.kind {
+        FastSampleKind::Gray8 => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(pixel_count)
+                .map_err(|_| ImageError::ResourceLimit("cannot allocate pixel buffer".into()))?;
+            match &spec.strips {
+                StripLayout::Contiguous(range) => out.extend_from_slice(&bytes[range.clone()]),
+                StripLayout::Scattered(ranges) => {
+                    for range in ranges {
+                        out.extend_from_slice(&bytes[range.clone()]);
+                    }
+                }
+            }
+            Samples::Gray8(out)
+        }
+        FastSampleKind::Gray16 => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(pixel_count)
+                .map_err(|_| ImageError::ResourceLimit("cannot allocate pixel buffer".into()))?;
+            let push_slice = |out: &mut Vec<u16>, slice: &[u8]| {
+                out.extend(
+                    slice
+                        .chunks_exact(2)
+                        .map(|chunk| endian.u16([chunk[0], chunk[1]])),
+                );
+            };
+            match &spec.strips {
+                StripLayout::Contiguous(range) => push_slice(&mut out, &bytes[range.clone()]),
+                StripLayout::Scattered(ranges) => {
+                    for range in ranges {
+                        push_slice(&mut out, &bytes[range.clone()]);
+                    }
+                }
+            }
+            Samples::Gray16(out)
+        }
+        FastSampleKind::Gray32 => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(pixel_count)
+                .map_err(|_| ImageError::ResourceLimit("cannot allocate pixel buffer".into()))?;
+            let push_slice = |out: &mut Vec<f32>, slice: &[u8]| {
+                out.extend(
+                    slice
+                        .chunks_exact(4)
+                        .map(|chunk| endian.f32([chunk[0], chunk[1], chunk[2], chunk[3]])),
+                );
+            };
+            match &spec.strips {
+                StripLayout::Contiguous(range) => push_slice(&mut out, &bytes[range.clone()]),
+                StripLayout::Scattered(ranges) => {
+                    for range in ranges {
+                        push_slice(&mut out, &bytes[range.clone()]);
+                    }
+                }
+            }
+            Samples::Gray32(out)
+        }
+    };
+    Ok(Plane {
+        width: spec.width,
+        height: spec.height,
+        samples,
+    })
+}
+
+fn try_open_fast_tiff_stack(path: &Path) -> Result<Option<Stack>, ImageError> {
+    let io_error = |source| ImageError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let meta = fs::metadata(path).map_err(io_error)?;
+    if !meta.is_file() {
+        return Err(ImageError::Unsupported("expected a regular file".into()));
+    }
+    let file_len = meta.len();
+    if !(8..=MAX_FAST_FILE_BYTES).contains(&file_len) {
+        return Ok(None);
+    }
+    let Ok(len_usize) = usize::try_from(file_len) else {
+        return Ok(None);
+    };
+    let mut file = File::open(path).map_err(io_error)?;
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(len_usize).is_err() {
+        return Ok(None);
+    }
+    file.read_to_end(&mut bytes).map_err(io_error)?;
+    if bytes.len() < 8 {
+        return Ok(None);
+    }
+
+    let endian = match &bytes[..4] {
+        [b'I', b'I', 42, 0] => Endian::Little,
+        [b'M', b'M', 0, 42] => Endian::Big,
+        _ => return Ok(None),
+    };
+    let mut ifd_offset = endian.u32([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if ifd_offset == 0 {
+        return Ok(None);
+    }
+
+    let mut seen_ifds = HashSet::new();
+    let mut specs: Vec<FastPlaneSpec> = Vec::new();
+    let mut first_dims: Option<(u32, u32)> = None;
+    let mut first_kind: Option<FastSampleKind> = None;
+    let mut bytes_per_plane = 0u64;
+
+    let mut desc_entry = None;
+    let mut x_res_entry = None;
+    let mut y_res_entry = None;
+    let mut res_unit_entry = None;
+
+    while ifd_offset != 0 {
+        if ifd_offset < 8 || !seen_ifds.insert(ifd_offset) {
+            return Ok(None);
+        }
+        let Some(entry_count_u16) = endian.u16_at(&bytes, ifd_offset) else {
+            return Ok(None);
+        };
+        let entry_count = usize::from(entry_count_u16);
+        if entry_count == 0 || entry_count > MAX_IFD_ENTRIES {
+            return Ok(None);
+        }
+        let Some(entries_start) = ifd_offset.checked_add(2) else {
+            return Ok(None);
+        };
+        let Some(next_ptr_offset) = entries_start.checked_add(entry_count * 12) else {
+            return Ok(None);
+        };
+        let Some(next_ifd_u32) = endian.u32_at(&bytes, next_ptr_offset) else {
+            return Ok(None);
+        };
+
+        let mut width_entry = None;
+        let mut height_entry = None;
+        let mut bits_entry = None;
+        let mut compression_entry = None;
+        let mut photometric_entry = None;
+        let mut fill_order_entry = None;
+        let mut strip_offsets_entry = None;
+        let mut orientation_entry = None;
+        let mut samples_entry = None;
+        let mut rows_per_strip_entry = None;
+        let mut strip_counts_entry = None;
+        let mut planar_entry = None;
+        let mut predictor_entry = None;
+        let mut sample_format_entry = None;
+        let mut subfile_entry = None;
+
+        for idx in 0..entry_count {
+            let entry = RawIfdEntry::parse(
+                endian,
+                &bytes[entries_start + idx * 12..entries_start + (idx + 1) * 12],
+            );
+            let slot = match entry.tag {
+                TAG_NEW_SUBFILE_TYPE => &mut subfile_entry,
+                TAG_WIDTH => &mut width_entry,
+                TAG_HEIGHT => &mut height_entry,
+                TAG_BITS_PER_SAMPLE => &mut bits_entry,
+                TAG_COMPRESSION => &mut compression_entry,
+                TAG_PHOTOMETRIC => &mut photometric_entry,
+                TAG_FILL_ORDER => &mut fill_order_entry,
+                TAG_IMAGE_DESCRIPTION if specs.is_empty() => &mut desc_entry,
+                TAG_STRIP_OFFSETS => &mut strip_offsets_entry,
+                TAG_ORIENTATION => &mut orientation_entry,
+                TAG_SAMPLES_PER_PIXEL => &mut samples_entry,
+                TAG_ROWS_PER_STRIP => &mut rows_per_strip_entry,
+                TAG_STRIP_BYTE_COUNTS => &mut strip_counts_entry,
+                TAG_X_RESOLUTION if specs.is_empty() => &mut x_res_entry,
+                TAG_Y_RESOLUTION if specs.is_empty() => &mut y_res_entry,
+                TAG_PLANAR_CONFIGURATION => &mut planar_entry,
+                TAG_RESOLUTION_UNIT if specs.is_empty() => &mut res_unit_entry,
+                TAG_PREDICTOR => &mut predictor_entry,
+                TAG_TILE_WIDTH | TAG_TILE_LENGTH | TAG_TILE_OFFSETS | TAG_TILE_BYTE_COUNTS
+                | TAG_EXTRA_SAMPLES => return Ok(None),
+                TAG_SAMPLE_FORMAT => &mut sample_format_entry,
+                _ => continue,
+            };
+            if slot.is_some() {
+                return Ok(None);
+            }
+            *slot = Some(entry);
+        }
+
+        if subfile_entry.is_some_and(|e| e.scalar_u32(endian) != Some(0)) {
+            return Ok(None);
+        }
+        if compression_entry.is_some_and(|e| e.scalar_u32(endian) != Some(1)) {
+            return Ok(None);
+        }
+        if photometric_entry.and_then(|e| e.scalar_u32(endian)) != Some(1) {
+            return Ok(None);
+        }
+        if fill_order_entry.is_some_and(|e| e.scalar_u32(endian) != Some(1)) {
+            return Ok(None);
+        }
+        if orientation_entry.is_some_and(|e| e.scalar_u32(endian) != Some(1)) {
+            return Ok(None);
+        }
+        if samples_entry.is_some_and(|e| e.scalar_u32(endian) != Some(1)) {
+            return Ok(None);
+        }
+        if planar_entry.is_some_and(|e| e.scalar_u32(endian) != Some(1)) {
+            return Ok(None);
+        }
+        if predictor_entry.is_some_and(|e| e.scalar_u32(endian) != Some(1)) {
+            return Ok(None);
+        }
+
+        let Some(bits) = bits_entry.and_then(|e| e.scalar_u32(endian)) else {
+            return Ok(None);
+        };
+        let sample_format = match sample_format_entry {
+            Some(entry) => match entry.scalar_u32(endian) {
+                Some(value) => value,
+                None => return Ok(None),
+            },
+            None => 1,
+        };
+        let kind = match (bits, sample_format) {
+            (8, 1) => FastSampleKind::Gray8,
+            (16, 1) => FastSampleKind::Gray16,
+            (32, 3) => FastSampleKind::Gray32,
+            _ => return Ok(None),
+        };
+
+        let Some(width) = width_entry.and_then(|e| e.scalar_u32(endian)) else {
+            return Ok(None);
+        };
+        let Some(height) = height_entry.and_then(|e| e.scalar_u32(endian)) else {
+            return Ok(None);
+        };
+        checked_pixels(width, height)?;
+
+        let rows_per_strip = match rows_per_strip_entry {
+            Some(entry) => match entry.scalar_u32(endian) {
+                Some(value) if value > 0 => value,
+                _ => return Ok(None),
+            },
+            None => u32::MAX,
+        };
+        let (Some(strip_offsets), Some(strip_counts)) = (strip_offsets_entry, strip_counts_entry)
+        else {
+            return Ok(None);
+        };
+        let Some(strips) = parse_strip_layout(
+            &bytes,
+            endian,
+            &strip_offsets,
+            &strip_counts,
+            (width, height),
+            rows_per_strip,
+            kind.bytes_per_pixel(),
+        ) else {
+            return Ok(None);
+        };
+
+        if let (Some(dims0), Some(kind0)) = (first_dims, first_kind) {
+            if (width, height) != dims0 || kind != kind0 {
+                return Ok(None);
+            }
+            if specs.len() >= MAX_PLANES
+                || bytes_per_plane * (specs.len() as u64 + 1) > MAX_DECODED_BYTES
+            {
+                return Err(ImageError::ResourceLimit(
+                    "decoded stack limit reached".into(),
+                ));
+            }
+        } else {
+            first_dims = Some((width, height));
+            first_kind = Some(kind);
+            bytes_per_plane = u64::from(width) * u64::from(height) * kind.bytes_per_pixel() as u64;
+        }
+
+        specs.push(FastPlaneSpec {
+            width,
+            height,
+            kind,
+            strips,
+        });
+        ifd_offset = next_ifd_u32 as usize;
+    }
+
+    if specs.is_empty() {
+        return Ok(None);
+    }
+
+    let metadata = fast_description(&bytes, endian, desc_entry);
+    let calibration = fast_calibration(
+        &bytes,
+        endian,
+        &metadata,
+        res_unit_entry,
+        x_res_entry,
+        y_res_entry,
+    );
+    let axes = axes(&metadata, specs.len())?;
+
+    let (width, height) = first_dims.expect("specs is non-empty");
+    let total_pixels = width as usize * height as usize * specs.len();
+    let workers = worker_count(total_pixels, specs.len());
+    let planes = if workers <= 1 {
+        let mut planes = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            planes.push(decode_fast_plane(&bytes, endian, spec)?);
+        }
+        planes
+    } else {
+        let mut slots: Vec<Option<Result<Plane, ImageError>>> =
+            (0..specs.len()).map(|_| None).collect();
+        let chunk_planes = specs.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut pairs = slots
+                .chunks_mut(chunk_planes)
+                .zip(specs.chunks(chunk_planes));
+            let first_pair = pairs.next();
+            let bytes_ref = &bytes;
+            for (slot_chunk, spec_chunk) in pairs {
+                scope.spawn(move || {
+                    for (slot, spec) in slot_chunk.iter_mut().zip(spec_chunk) {
+                        *slot = Some(decode_fast_plane(bytes_ref, endian, spec));
+                    }
+                });
+            }
+            if let Some((slot_chunk, spec_chunk)) = first_pair {
+                for (slot, spec) in slot_chunk.iter_mut().zip(spec_chunk) {
+                    *slot = Some(decode_fast_plane(bytes_ref, endian, spec));
+                }
+            }
+        });
+        slots
+            .into_iter()
+            .map(|slot| slot.expect("worker populated plane slot"))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    Ok(Some(build_stack(planes, axes, &metadata, calibration)))
+}
+
+/// Read a single-channel, single-timepoint TIFF and project it while holding two planes.
+pub fn project_u16_tiff(path: &Path) -> Result<Plane, ImageError> {
+    let mut decoder = decoder(path)?;
+    let metadata = description(&mut decoder);
+    let mut maximum = read_plane(&mut decoder, None)?;
+    if maximum.gray16().is_none() {
+        return Err(ImageError::Unsupported(
+            "projection benchmark requires unsigned 16-bit grayscale".into(),
+        ));
+    }
+    let dimensions = (maximum.width, maximum.height);
+    let mut count = 1;
+    while decoder.more_images() {
+        if count == MAX_PLANES {
+            return Err(ImageError::ResourceLimit(
+                "stack directory limit reached".into(),
+            ));
+        }
+        decoder.next_image().map_err(decoder_error)?;
+        combine(&mut maximum, &read_plane(&mut decoder, Some(dimensions))?)?;
+        count += 1;
+    }
+    let axes = axes(&metadata, count)?;
+    if axes.channels != 1 || axes.frames != 1 {
+        return Err(ImageError::Unsupported(
+            "full-stack projection requires one channel and one timepoint".into(),
+        ));
+    }
+    Ok(maximum)
+}
+
+/// Encode one grayscale u16 plane into a TIFF writer without mutating the source.
+pub fn write_tiff(
+    writer: impl Write + Seek,
+    plane: &Plane,
+    calibration: Option<&Calibration>,
+) -> Result<(), ImageError> {
+    match &plane.samples {
+        Samples::Gray8(values) => encode::<Gray8>(writer, plane, calibration, values),
+        Samples::Gray16(values) => encode::<Gray16>(writer, plane, calibration, values),
+        Samples::Gray32(values) => encode::<Gray32Float>(writer, plane, calibration, values),
+        Samples::Rgb8(values) => encode::<RGB8>(writer, plane, calibration, values),
+    }
+}
+
+fn encode<C: EncoderColor>(
+    writer: impl Write + Seek,
+    plane: &Plane,
+    calibration: Option<&Calibration>,
+    samples: &[C::Inner],
+) -> Result<(), ImageError>
+where
+    [C::Inner]: ::tiff::encoder::TiffValue,
+{
+    let mut tiff = TiffEncoder::new(writer).map_err(decoder_error)?;
+    let mut image = tiff
+        .new_image::<C>(plane.width, plane.height)
+        .map_err(decoder_error)?;
+    image.resolution_unit(::tiff::tags::ResolutionUnit::None);
+    if let Some(calibration) = calibration {
+        let (n, d) = calibration.pixels_per_unit_x;
+        image.x_resolution(Rational { n, d });
+        let (n, d) = calibration.pixels_per_unit_y;
+        image.y_resolution(Rational { n, d });
+        let description = format!("ImageJ=1.54p\nunit={}\n", calibration.unit);
+        image
+            .encoder()
+            .write_tag(Tag::ImageDescription, description.as_str())
+            .map_err(decoder_error)?;
+    } else {
+        image.x_resolution(Rational { n: 1, d: 1 });
+        image.y_resolution(Rational { n: 1, d: 1 });
+    }
+    image.write_data(samples).map_err(decoder_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_maximum_projection_and_combine_are_bit_identical_to_serial_512x512() {
+        let width = 512u32;
+        let height = 512u32;
+        let n = width as usize * height as usize;
+
+        let make_f32_plane = |seed: usize| {
+            let mut v: Vec<f32> = (0..n)
+                .map(|i| ((i.wrapping_mul(17 + seed) % 997) as f32) - 200.0)
+                .collect();
+            v[10] = f32::NAN;
+            v[11] = if seed == 0 { f32::NAN } else { 42.0 };
+            v[12] = if seed == 1 { f32::INFINITY } else { -5.0 };
+            v[13] = f32::NEG_INFINITY;
+            v[14] = if seed == 0 { -0.0 } else { 0.0 };
+            Plane {
+                width,
+                height,
+                samples: Samples::Gray32(v),
+            }
+        };
+
+        let planes: Vec<Plane> = (0..5).map(make_f32_plane).collect();
+        let stack = Stack {
+            axes: Axes {
+                channels: 1,
+                slices: planes.len(),
+                frames: 1,
+            },
+            planes: planes.clone(),
+            spacing: None,
+            unit: None,
+            display_range: None,
+            calibration: None,
+        };
+
+        let parallel = stack.maximum_projection(0, 0).unwrap();
+
+        let mut serial = match &planes[0].samples {
+            Samples::Gray32(v) => v.clone(),
+            _ => unreachable!(),
+        };
+        for p in &planes[1..] {
+            let Samples::Gray32(next) = &p.samples else {
+                unreachable!();
+            };
+            max_slice_f32(&mut serial, next);
+        }
+
+        let Samples::Gray32(par_vals) = parallel.samples() else {
+            unreachable!();
+        };
+        for (a, b) in par_vals.iter().zip(&serial) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        let mut combined = planes[0].clone();
+        for p in &planes[1..] {
+            combine(&mut combined, p).unwrap();
+        }
+        let Samples::Gray32(comb_vals) = combined.samples() else {
+            unreachable!();
+        };
+        for (a, b) in comb_vals.iter().zip(&serial) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+}

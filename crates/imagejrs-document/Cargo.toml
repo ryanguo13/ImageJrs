@@ -1,0 +1,15 @@
+[package]
+name = "imagejrs-document"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+
+[dependencies]
+csv = "1.4"
+imagejrs-core = { path = "../imagejrs-core" }
+same-file = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.27"
+zip = { version = "4.6.1", default-features = false, features = ["deflate"] }

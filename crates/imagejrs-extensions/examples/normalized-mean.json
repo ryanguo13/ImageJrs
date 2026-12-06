@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "protocol": "imagejrs.roi-measurement.v1",
+  "id": "normalized-mean",
+  "program": [
+    { "op": "load", "field": "sum" },
+    { "op": "load", "field": "count" },
+    { "op": "divide" },
+    { "op": "constant", "value": 65535 },
+    { "op": "divide" }
+  ]
+}
