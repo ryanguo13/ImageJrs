@@ -110,7 +110,10 @@ fn histogram_planes(
         (min, max)
     } else if !whole_stack
         && bins == BINS
-        && matches!(first.samples(), Samples::Gray8(_) | Samples::Rgb8(_))
+        && matches!(
+            first.samples(),
+            Samples::Gray8(_) | Samples::Rgb8(_) | Samples::Rgba8(_)
+        )
     {
         (0.0, 255.0)
     } else {

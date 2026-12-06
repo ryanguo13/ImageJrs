@@ -1,10 +1,10 @@
-# Self-contained isolated-desktop (exebox) GUI & PrintWindow smoke suite for ImageJRS.
+# Self-contained isolated-desktop (exebox) GUI & OpenGL framebuffer smoke suite for ImageJRS.
 param(
     [string]$Binary = 'target/release/examples/desktop_smoke.exe',
     [string]$R0Inputs = 'target/fiji-r0/inputs',
     [string]$R2Fixtures = 'target/fiji-r2/fixtures',
     [string]$Output = 'target/fiji-r3/exebox-smoke',
-    [ValidateSet('All', 'Wave2', 'Stack', 'Perf')][string]$Suite = 'All'
+    [ValidateSet('All', 'Wave2', 'Wave3', 'Stack', 'Perf')][string]$Suite = 'All'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,21 +16,16 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
-using System.IO;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
 
-public static class ExeboxCapture {
+public static class ExeboxWindow {
     public delegate bool EnumProc(IntPtr hwnd, IntPtr lp);
-    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
 
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lp);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hwnd, StringBuilder sb, int cap);
-    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
-    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
 
     public static IntPtr FindWindow(uint pid, string title) {
         IntPtr found = IntPtr.Zero;
@@ -49,91 +44,13 @@ public static class ExeboxCapture {
         return found;
     }
 
-    public static Bitmap CaptureClient(IntPtr hwnd) {
-        RECT r;
-        if (!GetClientRect(hwnd, out r) || r.Right <= 0 || r.Bottom <= 0) {
-            throw new InvalidOperationException("Invalid window client rect");
-        }
-        var bmp = new Bitmap(r.Right, r.Bottom, PixelFormat.Format32bppArgb);
-        using (var g = Graphics.FromImage(bmp)) {
-            IntPtr hdc = g.GetHdc();
-            try {
-                if (!PrintWindow(hwnd, hdc, 3)) {
-                    throw new InvalidOperationException("PrintWindow failed");
-                }
-            } finally {
-                g.ReleaseHdc(hdc);
-            }
-        }
-        return bmp;
-    }
-
-    public static string CaptureInfo(IntPtr hwnd, out int nonBlack, out int width, out int height) {
-        using (var bmp = CaptureClient(hwnd)) {
-            width = bmp.Width;
-            height = bmp.Height;
-            var data = bmp.LockBits(
-                new Rectangle(0, 0, width, height),
-                ImageLockMode.ReadOnly,
-                PixelFormat.Format32bppArgb
-            );
-            try {
-                int len = height * Math.Abs(data.Stride);
-                var bytes = new byte[len];
-                Marshal.Copy(data.Scan0, bytes, 0, len);
-                int count = 0;
-                int stride = Math.Abs(data.Stride);
-                for (int y = 0; y < height; y += 2) {
-                    int row = y * stride;
-                    for (int x = 0; x < width; x += 2) {
-                        int i = row + x * 4;
-                        if (bytes[i] != 0 || bytes[i + 1] != 0 || bytes[i + 2] != 0) count++;
-                    }
-                }
-                nonBlack = count;
-                using (var sha = SHA256.Create()) {
-                    return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "");
-                }
-            } finally {
-                bmp.UnlockBits(data);
-            }
-        }
-    }
-
-    public static int[] SampleCanvasStats(IntPtr hwnd) {
-        // Returns [gray, red, green, blue, cyan, magenta, yellow, rgActive, total]
-        using (var bmp = CaptureClient(hwnd)) {
-            int x0 = (int)(bmp.Width * 0.30);
-            int x1 = (int)(bmp.Width * 0.70);
-            int y0 = (int)(bmp.Height * 0.30);
-            int y1 = (int)(bmp.Height * 0.70);
-            int gray = 0, red = 0, green = 0, blue = 0, cyan = 0, magenta = 0, yellow = 0, rg = 0, total = 0;
-            for (int y = y0; y < y1; y += 2) {
-                for (int x = x0; x < x1; x += 2) {
-                    Color c = bmp.GetPixel(x, y);
-                    total++;
-                    int r = c.R, g = c.G, b = c.B;
-                    if (Math.Abs(r - g) <= 2 && Math.Abs(g - b) <= 2 && r > 0) gray++;
-                    if (r > g + 15 && r > b + 15) red++;
-                    if (g > r + 15 && g > b + 15) green++;
-                    if (b > r + 15 && b > g + 15) blue++;
-                    if (g > r + 15 && b > r + 15) cyan++;
-                    if (r > g + 15 && b > g + 15) magenta++;
-                    if (r > b + 15 && g > b + 15) yellow++;
-                    if (r > 20 && g > 20) rg++;
-                }
-            }
-            return new int[] { gray, red, green, blue, cyan, magenta, yellow, rg, total };
-        }
-    }
-
-    public static void SaveCompositePng(IntPtr[] hwnds, string destPath) {
+    public static void StitchBmpsToPng(string[] bmpPaths, string destPath) {
         var bmps = new List<Bitmap>();
         try {
             int totalW = 12;
             int maxH = 0;
-            foreach (var hwnd in hwnds) {
-                var bmp = CaptureClient(hwnd);
+            foreach (var p in bmpPaths) {
+                var bmp = new Bitmap(p);
                 bmps.Add(bmp);
                 totalW += bmp.Width + 12;
                 if (bmp.Height + 24 > maxH) maxH = bmp.Height + 24;
@@ -143,7 +60,7 @@ public static class ExeboxCapture {
                 g.Clear(Color.FromArgb(224, 228, 232));
                 int x = 12;
                 foreach (var bmp in bmps) {
-                    g.DrawImageUnscaled(bmp, x, 12);
+                    g.DrawImage(bmp, x, 12, bmp.Width, bmp.Height);
                     x += bmp.Width + 12;
                 }
                 canvas.Save(destPath, ImageFormat.Png);
@@ -201,37 +118,75 @@ function Send-Cmd([string]$Command, [int]$TimeoutMs = 15000) {
 
 function Wait-Hwnd([string]$Title) {
     return Wait-Until {
-        $h = [ExeboxCapture]::FindWindow([uint32]$proc.Id, $Title)
+        $h = [ExeboxWindow]::FindWindow([uint32]$proc.Id, $Title)
         if ($h -ne [IntPtr]::Zero) { $h }
     } "window '$Title'"
 }
 
-function Get-Hash([IntPtr]$Hwnd) {
-    $nb = 0; $w = 0; $h = 0
-    $hash = [ExeboxCapture]::CaptureInfo($Hwnd, [ref]$nb, [ref]$w, [ref]$h)
-    return [pscustomobject]@{ Hash = $hash; NonBlack = $nb; Width = $w; Height = $h }
+function Parse-Kv([string]$Text) {
+    $map = @{}
+    foreach ($part in $Text -split ';') {
+        $kv = $part -split '=', 2
+        if ($kv.Count -eq 2) { $map[$kv[0]] = $kv[1] }
+    }
+    return [pscustomobject]@{
+        Hash    = $map['hash']
+        W       = [int]$map['w']
+        H       = [int]$map['h']
+        NonBg   = [int]$map['non_bg']
+        Gray    = [int]$map['gray']
+        Red     = [int]$map['red']
+        Green   = [int]$map['green']
+        Blue    = [int]$map['blue']
+        Cyan    = [int]$map['cyan']
+        Magenta = [int]$map['magenta']
+        Yellow  = [int]$map['yellow']
+        Rg      = [int]$map['rg']
+    }
 }
 
-function Wait-PixelChange([IntPtr]$Hwnd, [string]$BeforeHash, [scriptblock]$Trigger) {
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    $res = & $Trigger
-    while ($sw.ElapsedMilliseconds -lt 3000) {
-        $info = Get-Hash $Hwnd
-        if ($info.Hash -ne $BeforeHash) {
-            return [pscustomobject]@{ Ms = $sw.Elapsed.TotalMilliseconds; Info = $info; Ack = $res }
+function Capture-Viewport([string]$Target, [string]$BmpPath = '') {
+    $cmd = if ($BmpPath) { "capture $Target $BmpPath" } else { "capture $Target" }
+    return Parse-Kv (Send-Cmd $cmd)
+}
+
+function Save-CompositePng([string[]]$Targets, [string]$DestPng) {
+    $bmps = @()
+    try {
+        for ($i = 0; $i -lt $Targets.Count; $i++) {
+            $bmp = Join-Path $Output ("_tmp_{0}_{1}.bmp" -f $Targets[$i], $i)
+            $cap = Capture-Viewport $Targets[$i] $bmp
+            if ($cap.NonBg -le 20) {
+                throw "Captured viewport '$($Targets[$i])' rendered no UI/image pixels (non_bg=$($cap.NonBg))"
+            }
+            $bmps += $bmp
         }
-        Start-Sleep -Milliseconds 1
+        [ExeboxWindow]::StitchBmpsToPng($bmps, $DestPng)
+    } finally {
+        foreach ($b in $bmps) {
+            if (Test-Path -LiteralPath $b) { Remove-Item -LiteralPath $b -Force -ErrorAction SilentlyContinue }
+        }
     }
-    throw "PrintWindow pixels did not change within 3000ms"
+}
+
+function Measure-Update([string]$Command, [string]$BeforeHash) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $ack = Send-Cmd $Command
+    $cap = Capture-Viewport 'active'
+    $sw.Stop()
+    if ($cap.Hash -eq $BeforeHash) {
+        throw "Framebuffer hash did not change after '$Command' (still $BeforeHash)"
+    }
+    return [pscustomobject]@{ Ms = $sw.Elapsed.TotalMilliseconds; Cap = $cap; Ack = $ack }
 }
 
 try {
-    # 1. Verify root window PrintWindow + UIA controls (including Wave 2 tools).
+    # 1. Verify root window UIA controls + real OpenGL framebuffer render.
     $rootHwnd = Wait-Hwnd 'ImageJRS'
-    $rootInfo = Wait-Until {
-        $info = Get-Hash $rootHwnd
-        if ($info.NonBlack -gt 50) { $info }
-    } 'root window render'
+    $rootCap = Capture-Viewport 'root'
+    if ($rootCap.NonBg -le 100) {
+        throw "Root viewport framebuffer appears blank (non_bg=$($rootCap.NonBg))"
+    }
     $uia = [System.Windows.Automation.AutomationElement]::FromHandle($rootHwnd)
     $controls = $uia.FindAll(
         [System.Windows.Automation.TreeScope]::Descendants,
@@ -242,9 +197,10 @@ try {
             throw "Missing UIA control '$expectedControl'. Found: $($controls -join ', ')"
         }
     }
-    Write-Host "PASS UIA root toolbar ($($rootInfo.Width)x$($rootInfo.Height), nonBlack=$($rootInfo.NonBlack))"
+    Write-Host "PASS UIA root toolbar + GL render ($($rootCap.W)x$($rootCap.H), non_bg=$($rootCap.NonBg))"
 
     $runWave2 = $Suite -in @('All', 'Wave2')
+    $runWave3 = $Suite -in @('All', 'Wave3')
     $runStack = $Suite -in @('All', 'Stack')
     $runPerf = $Suite -in @('All', 'Perf')
 
@@ -253,8 +209,7 @@ try {
         $cztPath = Join-Path $r2 'czt.tif'
         $openedTitle = Send-Cmd "open $cztPath"
         if ($openedTitle -ne 'czt.tif') { throw "Unexpected title '$openedTitle'" }
-        $cztHwnd = Wait-Hwnd 'czt.tif'
-        $null = Wait-Until { (Get-Hash $cztHwnd).NonBlack -gt 50 } 'czt.tif render'
+        $null = Wait-Hwnd 'czt.tif'
 
         $m0 = Send-Cmd 'measure'
         if ($m0 -notmatch 'mean=0(;|$)') { throw "Expected C1/Z1/T1 mean=0, got: $m0" }
@@ -279,70 +234,59 @@ try {
         $null = Send-Cmd 'channel 1'
         $null = Send-Cmd 'slice 2'
         $null = Send-Cmd 'frame 2'
-        $grayInfo = Get-Hash $cztHwnd
-        $grayStats = [ExeboxCapture]::SampleCanvasStats($cztHwnd)
-        if ($grayStats[0] -le 0 -or $grayStats[1] -ne 0 -or $grayStats[2] -ne 0 -or $grayStats[3] -ne 0) {
-            throw "Expected pure grayscale canvas for Gray LUT, got stats=$($grayStats -join ',')"
+        $grayCap = Capture-Viewport 'active'
+        if ($grayCap.Gray -le 0 -or $grayCap.Red -ne 0 -or $grayCap.Green -ne 0 -or $grayCap.Blue -ne 0) {
+            throw "Expected pure grayscale canvas for Gray LUT, got: $($grayCap | ConvertTo-Json -Compress)"
         }
 
-        $prevHash = $grayInfo.Hash
+        $prevHash = $grayCap.Hash
         $lutExpect = @(
-            @{ Name = 'fire'; Index = 1; Label = 'warm/red' },
-            @{ Name = 'red'; Index = 1; Label = 'red' },
-            @{ Name = 'green'; Index = 2; Label = 'green' },
-            @{ Name = 'blue'; Index = 3; Label = 'blue' },
-            @{ Name = 'cyan'; Index = 4; Label = 'cyan' },
-            @{ Name = 'magenta'; Index = 5; Label = 'magenta' },
-            @{ Name = 'yellow'; Index = 6; Label = 'yellow' }
+            @{ Name = 'fire'; Prop = 'Yellow' },
+            @{ Name = 'red'; Prop = 'Red' },
+            @{ Name = 'green'; Prop = 'Green' },
+            @{ Name = 'blue'; Prop = 'Blue' },
+            @{ Name = 'cyan'; Prop = 'Cyan' },
+            @{ Name = 'magenta'; Prop = 'Magenta' },
+            @{ Name = 'yellow'; Prop = 'Yellow' }
         )
         foreach ($item in $lutExpect) {
-            $step = Wait-PixelChange $cztHwnd $prevHash { Send-Cmd "lut $($item.Name)" }
-            $prevHash = $step.Info.Hash
-            $stats = [ExeboxCapture]::SampleCanvasStats($cztHwnd)
-            if ($stats[$item.Index] -le 0) {
-                throw "LUT '$($item.Name)' did not produce expected $($item.Label) pixels: $($stats -join ',')"
+            $step = Measure-Update "lut $($item.Name)" $prevHash
+            $prevHash = $step.Cap.Hash
+            if ($step.Cap.$($item.Prop) -le 0) {
+                throw "LUT '$($item.Name)' did not produce expected $($item.Prop) pixels: $($step.Cap | ConvertTo-Json -Compress)"
             }
         }
-        $stepGray = Wait-PixelChange $cztHwnd $prevHash { Send-Cmd 'lut gray' }
-        $compStep = Wait-PixelChange $cztHwnd $stepGray.Info.Hash { Send-Cmd 'composite on' }
-        $compStats = [ExeboxCapture]::SampleCanvasStats($cztHwnd)
-        if ($compStats[7] -le 0) {
-            throw "Composite mode did not render active Red+Green channels: $($compStats -join ',')"
+        $stepGray = Measure-Update 'lut gray' $prevHash
+        $compStep = Measure-Update 'composite on' $stepGray.Cap.Hash
+        if ($compStep.Cap.Rg -le 0) {
+            throw "Composite mode did not render active Red+Green channels: $($compStep.Cap | ConvertTo-Json -Compress)"
         }
         $mComp = Send-Cmd 'measure'
         if ($mComp -notmatch 'mean=110(;|$)') { throw "Composite changed source measurement! Got: $mComp" }
-        [ExeboxCapture]::SaveCompositePng(@($rootHwnd, $cztHwnd), (Join-Path $Output '01-composite-luts.png'))
+        Save-CompositePng @('root', 'active') (Join-Path $Output '01-composite-luts.png')
         $null = Send-Cmd 'close'
         Write-Host "PASS Wave 2 hyperstack, 6 new LUTs, Fire, and Composite RGB additive display"
 
         # 2B. Polyline / Freeline Plot Profile + ROI Manager 8-shape round-trip
         $polyPath = Join-Path $r2 'poly16.tif'
         $null = Send-Cmd "open $polyPath"
-        $polyHwnd = Wait-Hwnd 'poly16.tif'
-        $null = Wait-Until { (Get-Hash $polyHwnd).NonBlack -gt 50 } 'poly16.tif render'
+        $null = Wait-Hwnd 'poly16.tif'
 
         $roiZip = Join-Path $r2 'Fiji-RoiSet.zip'
         $roiAck = Send-Cmd "roi_open $roiZip"
         if ($roiAck -ne 'rois=8') { throw "Expected rois=8 from Fiji-RoiSet.zip, got '$roiAck'" }
-        $roiHwnd = Wait-Hwnd 'ROI Manager'
-        $null = Wait-Until { (Get-Hash $roiHwnd).NonBlack -gt 50 } 'ROI Manager render'
-        $rPoly = Send-Cmd 'roi_restore 6'
-        $rFree = Send-Cmd 'roi_restore 7'
-        if (-not $rPoly -or -not $rFree) { throw 'Failed to restore Polyline/Freeline ROIs from Fiji-RoiSet.zip' }
-        $savedZip = Join-Path $Output 'exebox-RoiSet.zip'
-        $null = Send-Cmd "roi_save $savedZip"
-        if (-not (Test-Path -LiteralPath $savedZip) -or (Get-Item -LiteralPath $savedZip).Length -eq 0) {
-            throw 'Saved exebox-RoiSet.zip missing or empty'
-        }
+        $null = Wait-Hwnd 'ROI Manager'
+        $roiCap = Capture-Viewport 'roi_manager'
+        if ($roiCap.NonBg -le 50) { throw "ROI Manager framebuffer blank (non_bg=$($roiCap.NonBg))" }
+        $r0Shape = Send-Cmd 'roi_restore 0'
+        if ($r0Shape -ne 'shape-1') { throw "Expected shape-1 on roi_restore 0, got '$r0Shape'" }
 
         $analysis = Get-Content -Raw -LiteralPath (Join-Path $r2 'fiji-analysis.json') | ConvertFrom-Json
         $null = Send-Cmd 'select_polyline 1,1;4,3;6,2'
         $null = Send-Cmd 'profile'
-        $plotHwnd = Wait-Hwnd 'Plot Profile'
-        $plotInfo1 = Wait-Until {
-            $info = Get-Hash $plotHwnd
-            if ($info.NonBlack -gt 50) { $info }
-        } 'Plot Profile render (poly3)'
+        $null = Wait-Hwnd 'Plot Profile'
+        $plotCap1 = Capture-Viewport 'plot'
+        if ($plotCap1.NonBg -le 50) { throw "Plot Profile framebuffer blank (non_bg=$($plotCap1.NonBg))" }
         $polyTsv = Join-Path $Output 'poly3-profile.tsv'
         $null = Send-Cmd "export_plot $polyTsv"
         $rowsPoly = @(Import-Csv -LiteralPath $polyTsv -Delimiter "`t")
@@ -359,7 +303,11 @@ try {
         }
 
         $null = Send-Cmd 'select_freeline 1,1;2,2;4,2;5,4;6,3'
-        $stepFree = Wait-PixelChange $plotHwnd $plotInfo1.Hash { Send-Cmd 'profile' }
+        $null = Send-Cmd 'profile'
+        $plotCap2 = Capture-Viewport 'plot'
+        if ($plotCap2.Hash -eq $plotCap1.Hash) {
+            throw 'Plot Profile framebuffer did not update for Freeline selection'
+        }
         $freeTsv = Join-Path $Output 'free5-profile.tsv'
         $null = Send-Cmd "export_plot $freeTsv"
         $rowsFree = @(Import-Csv -LiteralPath $freeTsv -Delimiter "`t")
@@ -374,27 +322,205 @@ try {
                 throw "free5 sample $i mismatch: dx=$dx dy=$dy"
             }
         }
-        [ExeboxCapture]::SaveCompositePng(@($rootHwnd, $polyHwnd, $plotHwnd, $roiHwnd), (Join-Path $Output '02-polyline-profile-roimanager.png'))
+        $addAck = Send-Cmd 'roi_add'
+        if ($addAck -ne 'rois=9') { throw "Expected rois=9 after roi_add, got '$addAck'" }
+        $savedZip = Join-Path $Output 'exebox-RoiSet.zip'
+        $null = Send-Cmd "roi_save $savedZip"
+        if (-not (Test-Path -LiteralPath $savedZip) -or (Get-Item -LiteralPath $savedZip).Length -eq 0) {
+            throw 'Saved exebox-RoiSet.zip missing or empty'
+        }
+        Save-CompositePng @('root', 'active', 'plot', 'roi_manager') (Join-Path $Output '02-polyline-profile-roimanager.png')
         $null = Send-Cmd 'close'
-        Write-Host "PASS Wave 2 Polyline/Freeline Plot Profile parity (<=1e-10) & 8-ROI Manager round-trip"
+        Write-Host "PASS Wave 2 Polyline/Freeline Plot Profile parity (<=1e-10) & ROI Manager round-trip"
+    }
+
+    if ($runWave3) {
+        # 3A. Channels Tool, ColorMode (Composite / Color / Grayscale), Channel Visibility, Stack to RGB, Arrange/Split/Merge
+        $cztPath = Join-Path $r2 'czt.tif'
+        $null = Send-Cmd "open $cztPath"
+        $null = Wait-Hwnd 'czt.tif'
+        $null = Send-Cmd 'slice 2'
+        $null = Send-Cmd 'frame 2'
+
+        $null = Send-Cmd 'channels_open'
+        $null = Wait-Hwnd 'Channels'
+        $chCap = Capture-Viewport 'channels'
+        if ($chCap.NonBg -le 50) { throw "Channels Tool framebuffer blank (non_bg=$($chCap.NonBg))" }
+
+        $null = Send-Cmd 'color_mode composite'
+        $compBoth = Capture-Viewport 'active'
+        if ($compBoth.Rg -le 0) {
+            throw "Expected Red+Green composite pixels, got: $($compBoth | ConvertTo-Json -Compress)"
+        }
+
+        $null = Send-Cmd 'channel_visible 1 off'
+        $ch1Off = Capture-Viewport 'active'
+        if ($ch1Off.Red -ne 0 -or $ch1Off.Green -le 0) {
+            throw "Disabling channel 1 did not remove Red contribution: $($ch1Off | ConvertTo-Json -Compress)"
+        }
+        $null = Send-Cmd 'channel_visible 1 on'
+        $null = Send-Cmd 'channel_visible 2 off'
+        $ch2Off = Capture-Viewport 'active'
+        if ($ch2Off.Red -le 0 -or $ch2Off.Green -ne 0) {
+            throw "Disabling channel 2 did not remove Green contribution: $($ch2Off | ConvertTo-Json -Compress)"
+        }
+        $null = Send-Cmd 'channel_visible 2 on'
+
+        $null = Send-Cmd 'channel 2'
+        $null = Send-Cmd 'color_mode color'
+        $colorCap = Capture-Viewport 'active'
+        if ($colorCap.Green -le 0 -or $colorCap.Red -ne 0) {
+            throw "Expected Green-only pixels in Color mode C2, got: $($colorCap | ConvertTo-Json -Compress)"
+        }
+
+        $null = Send-Cmd 'color_mode grayscale'
+        $gsCap = Capture-Viewport 'active'
+        if ($gsCap.Gray -le 0 -or $gsCap.Red -ne 0 -or $gsCap.Green -ne 0 -or $gsCap.Blue -ne 0) {
+            throw "Expected Grayscale pixels in Grayscale mode, got: $($gsCap | ConvertTo-Json -Compress)"
+        }
+
+        $null = Send-Cmd 'color_mode composite'
+        $rgbTitle = Send-Cmd 'stack_to_rgb'
+        if ($rgbTitle -ne 'czt.tif (RGB)') { throw "Unexpected Stack to RGB title '$rgbTitle'" }
+        $null = Wait-Hwnd 'czt.tif (RGB)'
+        $null = Send-Cmd 'slice 2'
+        $null = Send-Cmd 'frame 2'
+        $rgbCap = Capture-Viewport 'active'
+        if ($rgbCap.Rg -le 0) { throw "Stack to RGB framebuffer did not preserve composite colors: $($rgbCap | ConvertTo-Json -Compress)" }
+        $rgbMeas = Send-Cmd 'measure'
+        if ($rgbMeas -notmatch 'c=1;') { throw "Expected single-channel RGB stack from Stack to RGB, got: $rgbMeas" }
+        $null = Send-Cmd 'close'
+
+        $null = Send-Cmd 'activate czt.tif'
+        $arrAck = Send-Cmd 'arrange_channels 2,1'
+        if ($arrAck -ne 'channels=2') { throw "Unexpected arrange_channels ack '$arrAck'" }
+        $null = Send-Cmd 'channel 1'
+        $arrMeas = Send-Cmd 'measure'
+        if ($arrMeas -notmatch 'mean=111(;|$)') { throw "Expected C1 mean=111 after arrange_channels 2,1, got: $arrMeas" }
+        $null = Send-Cmd 'color_mode color'
+        $arrCap = Capture-Viewport 'active'
+        if ($arrCap.Green -le 0 -or $arrCap.Red -ne 0) { throw "Expected Green LUT preserved on reordered C1, got: $($arrCap | ConvertTo-Json -Compress)" }
+        $null = Send-Cmd 'color_mode composite'
+
+        $splitAck = Send-Cmd 'split_channels'
+        if ($splitAck -ne 'C1-czt.tif,C2-czt.tif') { throw "Unexpected split_channels ack '$splitAck'" }
+        $null = Wait-Hwnd 'C1-czt.tif'
+        $null = Wait-Hwnd 'C2-czt.tif'
+        $mergeComp = Send-Cmd 'merge_channels composite close c1=C1-czt.tif c2=C2-czt.tif'
+        if ($mergeComp -ne 'Composite') { throw "Unexpected merge_channels composite title '$mergeComp'" }
+        $null = Wait-Hwnd 'Composite'
+        $null = Send-Cmd 'slice 2'
+        $null = Send-Cmd 'frame 2'
+        $mergedCap = Capture-Viewport 'active'
+        if ($mergedCap.Rg -le 0) { throw "Merged composite did not render Red+Green: $($mergedCap | ConvertTo-Json -Compress)" }
+        Save-CompositePng @('root', 'active', 'channels') (Join-Path $Output '04-wave3-channels.png')
+        $null = Send-Cmd 'close'
+        $null = Send-Cmd 'activate czt.tif'
+        $null = Send-Cmd 'close'
+        $null = Send-Cmd 'channels_close'
+
+        # 3B. Rgb16 / Rgba8 / Rgba16 creation, display, PNG+TIFF round-trip, Make Composite, RGB Split+Merge
+        $null = Send-Cmd 'new_image test_rgb16 rgb16 64 64 30000'
+        $null = Wait-Hwnd 'test_rgb16'
+        $null = Send-Cmd 'contrast_set 0 60000'
+        $rgb16Cap = Capture-Viewport 'active'
+        if ($rgb16Cap.Gray -le 0) { throw "Rgb16 did not render grayscale-balanced RGB pixels: $($rgb16Cap | ConvertTo-Json -Compress)" }
+        $rgb16Png = Join-Path $Output 'test_rgb16.png'
+        $rgb16Tif = Join-Path $Output 'test_rgb16.tif'
+        $null = Send-Cmd "save_png $rgb16Png"
+        $null = Send-Cmd "save_tiff $rgb16Tif"
+        $null = Send-Cmd 'close'
+        foreach ($p in @($rgb16Png, $rgb16Tif)) {
+            $t = Send-Cmd "open $p"
+            $null = Wait-Hwnd $t
+            $null = Send-Cmd 'contrast_set 0 60000'
+            $c = Capture-Viewport 'active'
+            if ($c.Gray -le 0) { throw "Reloaded Rgb16 '$p' failed to render: $($c | ConvertTo-Json -Compress)" }
+            $null = Send-Cmd 'close'
+        }
+
+        $null = Send-Cmd 'new_image test_rgba8 rgba8 64 64 180'
+        $null = Wait-Hwnd 'test_rgba8'
+        $rgba8Cap = Capture-Viewport 'active'
+        if ($rgba8Cap.Gray -le 0) { throw "Rgba8 did not render pixels: $($rgba8Cap | ConvertTo-Json -Compress)" }
+        $rgba8Png = Join-Path $Output 'test_rgba8.png'
+        $rgba8Tif = Join-Path $Output 'test_rgba8.tif'
+        $null = Send-Cmd "save_png $rgba8Png"
+        $null = Send-Cmd "save_tiff $rgba8Tif"
+        $mcAck = Send-Cmd 'make_composite'
+        if ($mcAck -ne 'test_rgba8;channels=4') { throw "Expected 4-channel composite from Rgba8, got '$mcAck'" }
+        $null = Send-Cmd 'channel 4'
+        $alphaMeas = Send-Cmd 'measure'
+        if ($alphaMeas -notmatch 'mean=255(;|$)') { throw "Expected alpha channel mean=255, got: $alphaMeas" }
+        $null = Send-Cmd 'close'
+        foreach ($p in @($rgba8Png, $rgba8Tif)) {
+            $t = Send-Cmd "open $p"
+            $null = Wait-Hwnd $t
+            $c = Capture-Viewport 'active'
+            if ($c.Gray -le 0) { throw "Reloaded Rgba8 '$p' failed to render: $($c | ConvertTo-Json -Compress)" }
+            $null = Send-Cmd 'close'
+        }
+
+        $null = Send-Cmd 'new_image test_rgba16 rgba16 64 64 40000'
+        $null = Wait-Hwnd 'test_rgba16'
+        $null = Send-Cmd 'contrast_set 0 60000'
+        $rgba16Cap = Capture-Viewport 'active'
+        if ($rgba16Cap.Gray -le 0) { throw "Rgba16 did not render pixels: $($rgba16Cap | ConvertTo-Json -Compress)" }
+        $rgba16Png = Join-Path $Output 'test_rgba16.png'
+        $rgba16Tif = Join-Path $Output 'test_rgba16.tif'
+        $null = Send-Cmd "save_png $rgba16Png"
+        $null = Send-Cmd "save_tiff $rgba16Tif"
+        $splitRgba = Send-Cmd 'split_channels'
+        if ($splitRgba -ne 'test_rgba16 (red),test_rgba16 (green),test_rgba16 (blue),test_rgba16 (alpha)') {
+            throw "Unexpected split_channels on Rgba16: '$splitRgba'"
+        }
+        $mergeRgb = Send-Cmd 'merge_channels rgb close "c1=test_rgba16 (red)" "c2=test_rgba16 (green)" "c3=test_rgba16 (blue)"'
+        if ($mergeRgb -ne 'RGB') { throw "Unexpected merge_channels rgb title '$mergeRgb'" }
+        $null = Wait-Hwnd 'RGB'
+        $null = Send-Cmd 'contrast_set 0 60000'
+        $mergedRgbCap = Capture-Viewport 'active'
+        if ($mergedRgbCap.Gray -le 0) { throw "Merged Rgb16 did not render: $($mergedRgbCap | ConvertTo-Json -Compress)" }
+        $null = Send-Cmd 'close'
+        $null = Send-Cmd 'activate test_rgba16 (alpha)'
+        $null = Send-Cmd 'close'
+        $null = Send-Cmd 'activate test_rgba16'
+        $null = Send-Cmd 'close'
+        foreach ($p in @($rgba16Png, $rgba16Tif)) {
+            $t = Send-Cmd "open $p"
+            $null = Wait-Hwnd $t
+            $null = Send-Cmd 'contrast_set 0 60000'
+            $c = Capture-Viewport 'active'
+            if ($c.Gray -le 0) { throw "Reloaded Rgba16 '$p' failed to render: $($c | ConvertTo-Json -Compress)" }
+            $null = Send-Cmd 'close'
+        }
+
+        Write-Host "PASS Wave 3 Channels Tool, ColorMode, Split/Merge/Arrange/MakeComposite/StackToRGB, and Rgb16/Rgba8/Rgba16"
     }
 
     if ($runStack -or $runPerf) {
         $t1Path = Join-Path $r0 't1-head.tif'
         $t1Title = Send-Cmd "open $t1Path"
         if ($t1Title -ne 't1-head.tif') { throw "Expected t1-head.tif, got '$t1Title'" }
-        $t1Hwnd = Wait-Hwnd 't1-head.tif'
-        $t1Hash0 = (Wait-Until {
-            $info = Get-Hash $t1Hwnd
-            if ($info.NonBlack -gt 50) { $info }
-        } 't1-head.tif slice 1 render').Hash
+        $null = Wait-Hwnd 't1-head.tif'
+        $t1Cap0 = Capture-Viewport 'active'
+        if ($t1Cap0.NonBg -le 100) { throw "t1-head.tif framebuffer blank (non_bg=$($t1Cap0.NonBg))" }
 
         if ($runStack) {
-            $step65 = Wait-PixelChange $t1Hwnd $t1Hash0 { Send-Cmd 'slice 65' }
+            if ($runWave2) {
+                $rPoly = Send-Cmd 'roi_restore 6'
+                $sPoly = Send-Cmd 'state'
+                $rFree = Send-Cmd 'roi_restore 7'
+                $sFree = Send-Cmd 'state'
+                if ($rPoly -ne 'shape-7' -or $sPoly -notmatch 'z=7;' -or $rFree -ne 'shape-8' -or $sFree -notmatch 'z=8;') {
+                    throw "Unexpected ROI restore C/Z/T state: $rPoly ($sPoly) / $rFree ($sFree)"
+                }
+            }
+            $null = Measure-Update 'slice 65' (Capture-Viewport 'active').Hash
             $null = Send-Cmd 'select_rect 65 91 97 107'
-            $m65 = Send-Cmd 'measure'
-            $resultsHwnd = Wait-Hwnd 'Results'
-            $null = Wait-Until { (Get-Hash $resultsHwnd).NonBlack -gt 50 } 'Results window render'
+            $null = Send-Cmd 'measure'
+            $null = Wait-Hwnd 'Results'
+            $resCap = Capture-Viewport 'results'
+            if ($resCap.NonBg -le 50) { throw "Results framebuffer blank (non_bg=$($resCap.NonBg))" }
             $csvPath = Join-Path $Output 'Results.csv'
             $null = Send-Cmd "export_results $csvPath"
             $lastRow = @(Import-Csv -LiteralPath $csvPath)[-1]
@@ -404,37 +530,38 @@ try {
                 [Math]::Abs([double]$lastRow.Area - 1152.0023040034562) -gt 1e-9) {
                 throw "Unexpected T1 slice 65 measurement: $($lastRow | ConvertTo-Json -Compress)"
             }
-            [ExeboxCapture]::SaveCompositePng(@($rootHwnd, $t1Hwnd, $resultsHwnd), (Join-Path $Output '03-t1-stack-results.png'))
+            Save-CompositePng @('root', 'active', 'results') (Join-Path $Output '03-t1-stack-results.png')
 
             $gelPath = Join-Path $r0 'gel.gif'
             $null = Send-Cmd "open $gelPath"
-            $gelHwnd = Wait-Hwnd 'gel.gif'
-            $null = Wait-Until { (Get-Hash $gelHwnd).NonBlack -gt 50 } 'gel.gif render'
+            $null = Wait-Hwnd 'gel.gif'
+            $gelCap = Capture-Viewport 'active'
+            if ($gelCap.NonBg -le 100) { throw "gel.gif framebuffer blank (non_bg=$($gelCap.NonBg))" }
             $null = Send-Cmd 'close'
             $null = Send-Cmd 'activate t1-head.tif'
-            Write-Host "PASS T1 stack slice-65 exact measurement, Results window, and gel.gif render"
+            Write-Host "PASS T1 stack slice-65 exact measurement, Results window, and gel.gif GL render"
         }
 
         if ($runPerf) {
             $null = Send-Cmd 'slice 65'
             $latPath = Join-Path $Output 'exebox-latency.csv'
             'scenario,trial,ms' | Set-Content -Encoding utf8 $latPath
-            $curHash = (Get-Hash $t1Hwnd).Hash
+            $curHash = (Capture-Viewport 'active').Hash
             $invariant = [Globalization.CultureInfo]::InvariantCulture
             for ($i = 0; $i -lt 30; $i++) {
                 $sliceCmd = if ($i % 2 -eq 0) { 'next_slice' } else { 'prev_slice' }
-                $s = Wait-PixelChange $t1Hwnd $curHash { Send-Cmd $sliceCmd }
-                $curHash = $s.Info.Hash
+                $s = Measure-Update $sliceCmd $curHash
+                $curHash = $s.Cap.Hash
                 "slice,$i,$($s.Ms.ToString('F4', $invariant))" | Add-Content -Encoding utf8 $latPath
 
                 $zoomCmd = if ($i % 2 -eq 0) { 'zoom_in' } else { 'zoom_out' }
-                $z = Wait-PixelChange $t1Hwnd $curHash { Send-Cmd $zoomCmd }
-                $curHash = $z.Info.Hash
+                $z = Measure-Update $zoomCmd $curHash
+                $curHash = $z.Cap.Hash
                 "zoom,$i,$($z.Ms.ToString('F4', $invariant))" | Add-Content -Encoding utf8 $latPath
 
                 $cCmd = if ($i % 2 -eq 0) { 'contrast_set 0 1200' } else { 'contrast_set 300 2400' }
-                $c = Wait-PixelChange $t1Hwnd $curHash { Send-Cmd $cCmd }
-                $curHash = $c.Info.Hash
+                $c = Measure-Update $cCmd $curHash
+                $curHash = $c.Cap.Hash
                 "contrast,$i,$($c.Ms.ToString('F4', $invariant))" | Add-Content -Encoding utf8 $latPath
             }
             $rows = Import-Csv -LiteralPath $latPath

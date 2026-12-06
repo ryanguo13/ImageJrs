@@ -239,7 +239,8 @@ fn source_tiff_and_hard_link_alias_cannot_be_overwritten() {
     }
 }
 
-#[cfg(unix)]
+// macOS (APFS) rejects non-UTF-8 file names with EILSEQ, so the fixture cannot be created there.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn non_utf8_source_path_is_rejected_without_writing_output() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};

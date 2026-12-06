@@ -1,18 +1,52 @@
 use crate::canvas::{Contrast, Lut};
-use eframe::egui::Context;
-use imagejrs_core::{Point, RectRoi, Selection};
+use eframe::egui::{self, Context, ViewportId};
+use imagejrs_core::{PixelType, Plane, Point, RectRoi, Selection, Stack};
 use imagejrs_document::{
     export_results_csv, read_rois, save_plane_png, save_plane_tiff, write_rois,
 };
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
 
-use super::{Action, Desktop, ImageWindow, update_texture};
+use super::{Action, ColorMode, Desktop, ImageWindow, Opened, update_texture};
 
 /// Outcome returned by executing a single desktop automation command.
 pub(crate) enum AutomationOutcome {
     Immediate(String),
     WaitForLoad,
+    WaitForCapture {
+        rx: mpsc::Receiver<egui::ColorImage>,
+        save_path: Option<PathBuf>,
+    },
     Quit(String),
+}
+
+/// Attaches a one-shot OpenGL framebuffer readback callback when `slot` targets `id`.
+pub(super) fn attach_capture(
+    slot: &mut Option<(ViewportId, mpsc::Sender<egui::ColorImage>)>,
+    ui: &egui::Ui,
+    id: ViewportId,
+) {
+    if !slot.as_ref().is_some_and(|(target, _)| *target == id) {
+        return;
+    }
+    let (_, tx) = slot.take().expect("capture slot present");
+    let sender = Mutex::new(Some(tx));
+    let callback = eframe::egui_glow::CallbackFn::new(move |info, painter| {
+        if let Ok(mut guard) = sender.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(painter.read_screen_rgba(info.screen_size_px));
+        }
+    });
+    ui.ctx()
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Debug,
+            ui.scope_id().with("smoke_capture"),
+        ))
+        .add(egui::PaintCallback {
+            rect: ui.max_rect(),
+            callback: Arc::new(callback),
+        });
 }
 
 impl Desktop {
@@ -71,6 +105,9 @@ impl Desktop {
                 Ok(AutomationOutcome::Immediate(rest.to_owned()))
             }
             "close" => {
+                if let Some(image) = self.active_image() {
+                    image.dirty = false;
+                }
                 self.perform(ctx, Action::Close);
                 Ok(AutomationOutcome::Immediate("closed".into()))
             }
@@ -214,23 +251,189 @@ impl Desktop {
                 if image.stack.axes.channels <= 1 {
                     return Err("composite requires an image with more than 1 channel".into());
                 }
+                let current = image.is_composite();
                 let enabled = match rest.to_ascii_lowercase().as_str() {
                     "on" => true,
                     "off" => false,
-                    "toggle" | "" => !image.composite,
+                    "toggle" | "" => !current,
                     other => {
                         return Err(format!(
                             "composite expects on, off, or toggle; got '{other}'"
                         ));
                     }
                 };
-                if image.composite != enabled {
+                if current != enabled {
                     self.perform(ctx, Action::ToggleComposite);
                 }
-                let composite = self.require_active_image()?.composite;
+                let composite = self.require_active_image()?.is_composite();
                 Ok(AutomationOutcome::Immediate(format!(
                     "composite={composite}"
                 )))
+            }
+            "new_image" => {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() != 5 {
+                    return Err(
+                        "Usage: new_image <title> <gray8|gray16|gray32|rgb8|rgb16|rgba8|rgba16> <width> <height> <fill>"
+                            .into(),
+                    );
+                }
+                let title = parts[0].to_owned();
+                let kind = parse_pixel_type(parts[1])?;
+                let width: u32 = parts[2]
+                    .parse()
+                    .map_err(|_| format!("Invalid width '{}'", parts[2]))?;
+                let height: u32 = parts[3]
+                    .parse()
+                    .map_err(|_| format!("Invalid height '{}'", parts[3]))?;
+                let fill: u16 = parts[4]
+                    .parse()
+                    .map_err(|_| format!("Invalid fill '{}'", parts[4]))?;
+                let plane = Plane::blank(width, height, kind, fill).map_err(|e| e.to_string())?;
+                let contrast = Contrast::for_plane(&plane);
+                self.add_image(
+                    ctx,
+                    Opened {
+                        source: PathBuf::new(),
+                        title: Some(title.clone()),
+                        stack: Stack::from_plane(plane),
+                        roi: None,
+                        contrast,
+                    },
+                );
+                Ok(AutomationOutcome::Immediate(title))
+            }
+            "channels_open" => {
+                self.perform(ctx, Action::ChannelsTool);
+                Ok(AutomationOutcome::Immediate("channels_open".into()))
+            }
+            "channels_close" => {
+                self.channels_tool_open = false;
+                Ok(AutomationOutcome::Immediate("channels_close".into()))
+            }
+            "color_mode" => {
+                let mode = match rest.trim().to_ascii_lowercase().as_str() {
+                    "composite" => ColorMode::Composite,
+                    "color" => ColorMode::Color,
+                    "grayscale" | "gray" => ColorMode::Grayscale,
+                    other => {
+                        return Err(format!(
+                            "color_mode expects composite, color, or grayscale; got '{other}'"
+                        ));
+                    }
+                };
+                let image = self.require_active_image()?;
+                if mode == ColorMode::Composite && image.stack.axes.channels <= 1 {
+                    return Err("composite color_mode requires more than 1 channel".into());
+                }
+                image.color_mode = mode;
+                update_texture(ctx, image);
+                Ok(AutomationOutcome::Immediate(format!("color_mode={mode:?}")))
+            }
+            "channel_visible" => {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() != 2 {
+                    return Err("Usage: channel_visible <1-based-channel> <on|off|toggle>".into());
+                }
+                let index = parse_one_based(parts[0], "channel_visible")?;
+                let image = self.require_active_image()?;
+                image.sync_channel_metadata();
+                if index > image.stack.axes.channels {
+                    return Err(format!(
+                        "channel {index} exceeds stack channels ({})",
+                        image.stack.axes.channels
+                    ));
+                }
+                let slot = index - 1;
+                let next = match parts[1].to_ascii_lowercase().as_str() {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    "toggle" => !image.channel_enabled[slot],
+                    other => {
+                        return Err(format!(
+                            "channel_visible expects on, off, or toggle; got '{other}'"
+                        ));
+                    }
+                };
+                image.channel_enabled[slot] = next;
+                update_texture(ctx, image);
+                Ok(AutomationOutcome::Immediate(format!("c{index}={next}")))
+            }
+            "split_channels" => {
+                let titles = self.split_channels(ctx)?;
+                Ok(AutomationOutcome::Immediate(titles.join(",")))
+            }
+            "merge_channels" => {
+                let parts = split_quoted_args(rest)?;
+                if parts.len() < 3 {
+                    return Err(
+                        "Usage: merge_channels <composite|rgb> <keep|close> c1=<title> ...".into(),
+                    );
+                }
+                let create_composite = match parts[0].to_ascii_lowercase().as_str() {
+                    "composite" => true,
+                    "rgb" => false,
+                    other => {
+                        return Err(format!(
+                            "merge_channels mode expects composite or rgb, got '{other}'"
+                        ));
+                    }
+                };
+                let keep_sources = match parts[1].to_ascii_lowercase().as_str() {
+                    "keep" => true,
+                    "close" => false,
+                    other => {
+                        return Err(format!(
+                            "merge_channels source handling expects keep or close, got '{other}'"
+                        ));
+                    }
+                };
+                let mut slots = [None; 7];
+                for spec in &parts[2..] {
+                    let (key, title) = spec
+                        .split_once('=')
+                        .ok_or_else(|| format!("Expected slot=title, got '{spec}'"))?;
+                    let slot_idx = match key.to_ascii_lowercase().as_str() {
+                        "c1" | "red" => 0,
+                        "c2" | "green" => 1,
+                        "c3" | "blue" => 2,
+                        "c4" | "gray" => 3,
+                        "c5" | "cyan" => 4,
+                        "c6" | "magenta" => 5,
+                        "c7" | "yellow" => 6,
+                        other => return Err(format!("Unknown merge channel slot '{other}'")),
+                    };
+                    if title != "*None*" {
+                        let id = self
+                            .images
+                            .iter()
+                            .find(|img| img.title() == title)
+                            .map(|img| img.id)
+                            .ok_or_else(|| format!("Merge source '{title}' is not open"))?;
+                        slots[slot_idx] = Some(id);
+                    }
+                }
+                let merged_title =
+                    self.apply_merge_channels(ctx, slots, create_composite, keep_sources)?;
+                Ok(AutomationOutcome::Immediate(merged_title))
+            }
+            "make_composite" => {
+                let title = self.make_composite(ctx)?;
+                let channels = self.require_active_image()?.stack.axes.channels;
+                Ok(AutomationOutcome::Immediate(format!(
+                    "{title};channels={channels}"
+                )))
+            }
+            "stack_to_rgb" => {
+                let title = self.stack_to_rgb(ctx)?;
+                Ok(AutomationOutcome::Immediate(title))
+            }
+            "arrange_channels" => {
+                if rest.trim().is_empty() {
+                    return Err("Usage: arrange_channels <1-based-comma-order>".into());
+                }
+                let count = self.apply_arrange_channels(ctx, rest)?;
+                Ok(AutomationOutcome::Immediate(format!("channels={count}")))
             }
             "select_rect" => {
                 let [x0, y0, x1, y1] = parse_u32s::<4>(rest, "select_rect <x0> <y0> <x1> <y1>")?;
@@ -450,6 +653,58 @@ impl Desktop {
                 }
                 Ok(AutomationOutcome::Immediate(rest.to_owned()))
             }
+            "capture" => {
+                let (target, save_path) = split_command(rest);
+                if target.is_empty() {
+                    return Err(
+                        "Usage: capture <root|active|plot|results|roi_manager|contrast|channels> [bmp_path]"
+                            .into(),
+                    );
+                }
+                let viewport_id = match target {
+                    "root" => ViewportId::ROOT,
+                    "active" => self
+                        .active
+                        .ok_or_else(|| "No active image window to capture".to_owned())?,
+                    "plot" => {
+                        if self.plot.is_none() {
+                            return Err("Plot window is not open".into());
+                        }
+                        ViewportId::from_hash_of("plot")
+                    }
+                    "results" => {
+                        if !self.results_open {
+                            return Err("Results window is not open".into());
+                        }
+                        ViewportId::from_hash_of("results")
+                    }
+                    "roi_manager" => {
+                        if !self.roi_manager_open {
+                            return Err("ROI Manager window is not open".into());
+                        }
+                        ViewportId::from_hash_of("roi manager")
+                    }
+                    "contrast" => {
+                        if !self.contrast_open {
+                            return Err("B&C window is not open".into());
+                        }
+                        ViewportId::from_hash_of("contrast")
+                    }
+                    "channels" => {
+                        if !self.channels_tool_open {
+                            return Err("Channels window is not open".into());
+                        }
+                        ViewportId::from_hash_of("channels")
+                    }
+                    other => return Err(format!("Unknown capture target '{other}'")),
+                };
+                let (tx, rx) = mpsc::channel();
+                self.capture = Some((viewport_id, tx));
+                ctx.request_repaint_of(viewport_id);
+                ctx.request_repaint_of(ViewportId::ROOT);
+                let save_path = (!save_path.is_empty()).then(|| PathBuf::from(save_path));
+                Ok(AutomationOutcome::WaitForCapture { rx, save_path })
+            }
             "state" => {
                 let images = self.images.len();
                 let results = self.results.len();
@@ -462,14 +717,15 @@ impl Desktop {
                     .find(|image| Some(image.id) == self.active)
                 {
                     format!(
-                        "active={};images={images};c={};z={};t={};composite={};lut={:?};scale={:.4};results={results};rois={rois};status={status};error={error}",
+                        "active={};images={images};c={};z={};t={};composite={};lut={:?};scale={:.4};results={results};rois={rois};status={status};error={error};color_mode={:?}",
                         image.title(),
                         image.channel + 1,
                         image.slice + 1,
                         image.frame + 1,
-                        image.composite,
+                        image.is_composite(),
                         image.lut,
-                        image.canvas.scale()
+                        image.canvas.scale(),
+                        image.color_mode
                     )
                 } else {
                     format!(
@@ -500,6 +756,38 @@ fn split_command(line: &str) -> (&str, &str) {
         Some(index) => (&line[..index], line[index..].trim()),
         None => (line, ""),
     }
+}
+
+fn split_quoted_args(input: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    for ch in input.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    args.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if in_quotes {
+        return Err("Unterminated quote in command arguments".into());
+    }
+    if has_token {
+        args.push(current);
+    }
+    Ok(args)
 }
 
 fn parse_one_based(value: &str, name: &str) -> Result<usize, String> {
@@ -537,6 +825,19 @@ fn valid_rect(x0: u32, y0: u32, x1: u32, y1: u32) -> Result<RectRoi, String> {
         ));
     }
     Ok(RectRoi { x0, y0, x1, y1 })
+}
+
+pub(crate) fn parse_pixel_type(name: &str) -> Result<PixelType, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "gray8" | "8-bit" => Ok(PixelType::Gray8),
+        "gray16" | "16-bit" => Ok(PixelType::Gray16),
+        "gray32" | "32-bit" => Ok(PixelType::Gray32),
+        "rgb8" | "rgb" => Ok(PixelType::Rgb8),
+        "rgb16" => Ok(PixelType::Rgb16),
+        "rgba8" | "rgba" => Ok(PixelType::Rgba8),
+        "rgba16" => Ok(PixelType::Rgba16),
+        other => Err(format!("Unknown pixel type '{other}'")),
+    }
 }
 
 pub(crate) fn parse_lut(name: &str) -> Result<Lut, String> {
@@ -583,10 +884,136 @@ pub(crate) fn parse_points(
     Ok(points)
 }
 
+/// Computes frame pixel hash, central canvas color stats, and optionally writes a 32-bit BMP.
+pub(crate) fn summarize_and_save_capture(
+    image: &egui::ColorImage,
+    save_path: Option<&Path>,
+) -> Result<String, String> {
+    let [w, h] = image.size;
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut non_bg = 0usize;
+    for pixel in &image.pixels {
+        let rgba = pixel.to_array();
+        for byte in rgba {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        if !matches!(
+            (rgba[0], rgba[1], rgba[2]),
+            (242, 242, 242) | (255, 255, 255)
+        ) {
+            non_bg += 1;
+        }
+    }
+
+    let x0 = w * 3 / 10;
+    let x1 = (w * 7 / 10).max(x0);
+    let y0 = h * 3 / 10;
+    let y1 = (h * 7 / 10).max(y0);
+    let (mut gray, mut red, mut green, mut blue) = (0usize, 0usize, 0usize, 0usize);
+    let (mut cyan, mut magenta, mut yellow, mut rg) = (0usize, 0usize, 0usize, 0usize);
+    for y in (y0..y1).step_by(2) {
+        for x in (x0..x1).step_by(2) {
+            let [r, g, b, _] = image.pixels[y * w + x].to_array();
+            let (ri, gi, bi) = (i16::from(r), i16::from(g), i16::from(b));
+            if (ri - gi).abs() <= 2 && (gi - bi).abs() <= 2 && r > 0 {
+                gray += 1;
+            }
+            if ri > gi + 15 && ri > bi + 15 {
+                red += 1;
+            }
+            if gi > ri + 15 && gi > bi + 15 {
+                green += 1;
+            }
+            if bi > ri + 15 && bi > gi + 15 {
+                blue += 1;
+            }
+            if gi > ri + 15 && bi > ri + 15 {
+                cyan += 1;
+            }
+            if ri > gi + 15 && bi > gi + 15 {
+                magenta += 1;
+            }
+            if ri > bi + 15 && gi > bi + 15 {
+                yellow += 1;
+            }
+            if r > 20 && g > 20 {
+                rg += 1;
+            }
+        }
+    }
+
+    if let Some(path) = save_path {
+        write_bmp_rgba(path, w, h, &image.pixels)?;
+    }
+
+    Ok(format!(
+        "hash={hash:016x};w={w};h={h};non_bg={non_bg};gray={gray};red={red};green={green};blue={blue};cyan={cyan};magenta={magenta};yellow={yellow};rg={rg}"
+    ))
+}
+
+fn write_bmp_rgba(
+    path: &Path,
+    width: usize,
+    height: usize,
+    pixels: &[egui::Color32],
+) -> Result<(), String> {
+    let pixel_bytes = width
+        .checked_mul(height)
+        .and_then(|count| count.checked_mul(4))
+        .ok_or_else(|| "Captured frame too large for BMP".to_owned())?;
+    let file_size = u32::try_from(54 + pixel_bytes)
+        .map_err(|_| "Captured frame exceeds 4 GiB BMP limit".to_owned())?;
+    let w = i32::try_from(width).map_err(|_| "BMP width overflow".to_owned())?;
+    let h = i32::try_from(height).map_err(|_| "BMP height overflow".to_owned())?;
+    let mut out = Vec::with_capacity(54 + pixel_bytes);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&(-h).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for pixel in pixels {
+        let [r, g, b, a] = pixel.to_array();
+        out.extend_from_slice(&[b, g, r, a]);
+    }
+    std::fs::write(path, out).map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_lut, parse_points};
+    use super::{parse_lut, parse_points, summarize_and_save_capture};
     use crate::canvas::Lut;
+    use eframe::egui::{Color32, ColorImage};
+
+    #[test]
+    fn summarize_and_save_capture_hashes_classifies_and_writes_bmp() {
+        let mut img = ColorImage::filled([10, 10], Color32::from_rgb(200, 180, 0));
+        let summary_yellow = summarize_and_save_capture(&img, None).unwrap();
+        assert!(summary_yellow.contains("w=10;h=10;non_bg=100;"));
+        assert!(summary_yellow.contains("yellow=4;rg=4"));
+
+        let bmp_path = std::env::temp_dir().join("imagejrs_capture_test.bmp");
+        img.pixels[55] = Color32::from_rgb(0, 200, 220);
+        let summary_changed = summarize_and_save_capture(&img, Some(&bmp_path)).unwrap();
+        assert_ne!(
+            summary_yellow.split(';').next(),
+            summary_changed.split(';').next()
+        );
+        let bytes = std::fs::read(&bmp_path).unwrap();
+        let _ = std::fs::remove_file(&bmp_path);
+        assert_eq!(&bytes[0..2], b"BM");
+        assert_eq!(bytes.len(), 54 + 10 * 10 * 4);
+    }
 
     #[test]
     fn parse_lut_accepts_all_wave2_and_base_variants() {
@@ -615,5 +1042,74 @@ mod tests {
         assert!(parse_points("1,1", 2, "select_polyline").is_err());
         assert!(parse_points("1,1;2,2", 3, "select_polygon").is_err());
         assert!(parse_points("1;2,3", 2, "select_polyline").is_err());
+    }
+
+    #[test]
+    fn wave3_automation_commands_exercise_color_and_rgb16_alpha() {
+        use super::{AutomationOutcome, Desktop};
+        use eframe::egui::Context;
+
+        let ctx = Context::default();
+        let mut desktop = Desktop::new(&ctx, None);
+
+        let ok = |out: Result<AutomationOutcome, String>| match out.unwrap() {
+            AutomationOutcome::Immediate(msg) => msg,
+            _ => panic!("expected immediate outcome"),
+        };
+
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "new_image rgba16_sample rgba16 8 8 40000")),
+            "rgba16_sample"
+        );
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "make_composite")),
+            "rgba16_sample;channels=4"
+        );
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "channels_open")),
+            "channels_open"
+        );
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "channel_visible 1 off")),
+            "c1=false"
+        );
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "color_mode color")),
+            "color_mode=Color"
+        );
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "color_mode grayscale")),
+            "color_mode=Grayscale"
+        );
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "color_mode composite")),
+            "color_mode=Composite"
+        );
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "arrange_channels 2,1")),
+            "channels=2"
+        );
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "stack_to_rgb")),
+            "rgba16_sample (RGB)"
+        );
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "activate rgba16_sample")),
+            "rgba16_sample"
+        );
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "split_channels")),
+            "C1-rgba16_sample,C2-rgba16_sample"
+        );
+        assert_eq!(
+            ok(desktop.run_automation(
+                &ctx,
+                "merge_channels composite close c1=C1-rgba16_sample c2=C2-rgba16_sample"
+            )),
+            "Composite"
+        );
+        let state = ok(desktop.run_automation(&ctx, "state"));
+        assert!(state.contains("composite=true;"));
+        assert!(state.contains("color_mode=Composite"));
     }
 }

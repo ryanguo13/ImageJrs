@@ -2,7 +2,9 @@ use crate::{raster::checked_pixels, ImageError, Plane, Samples};
 use ::tiff::{
     decoder::{ifd::Value, Decoder, DecodingResult},
     encoder::{
-        colortype::{ColorType as EncoderColor, Gray16, Gray32Float, Gray8, RGB8},
+        colortype::{
+            ColorType as EncoderColor, Gray16, Gray32Float, Gray8, RGB16, RGB8, RGBA16, RGBA8,
+        },
         Rational, TiffEncoder,
     },
     tags::Tag,
@@ -11,7 +13,7 @@ use ::tiff::{
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
-    io::{BufReader, Read, Seek, Write},
+    io::{BufReader, Read, Seek, SeekFrom, Write},
     ops::Range,
     path::Path,
 };
@@ -98,6 +100,43 @@ impl Stack {
         Self::from_frames(vec![plane])
     }
 
+    pub fn from_planes(planes: Vec<Plane>, axes: Axes) -> Result<Self, ImageError> {
+        let Some(first) = planes.first() else {
+            return Err(ImageError::Unsupported("stack cannot be empty".into()));
+        };
+        let expected = axes
+            .channels
+            .checked_mul(axes.slices)
+            .and_then(|value| value.checked_mul(axes.frames));
+        if expected != Some(planes.len()) {
+            return Err(ImageError::Unsupported(
+                "stack axes do not match plane count".into(),
+            ));
+        }
+        let dims = (first.width, first.height);
+        let kind = first.samples.pixel_type();
+        for plane in &planes[1..] {
+            if (plane.width, plane.height) != dims {
+                return Err(ImageError::Unsupported(
+                    "stack planes have different dimensions".into(),
+                ));
+            }
+            if plane.samples.pixel_type() != kind {
+                return Err(ImageError::Unsupported(
+                    "stack planes have different sample types".into(),
+                ));
+            }
+        }
+        Ok(Self {
+            planes,
+            axes,
+            spacing: None,
+            unit: None,
+            display_range: None,
+            calibration: None,
+        })
+    }
+
     pub(crate) fn from_frames(planes: Vec<Plane>) -> Self {
         Self {
             axes: Axes {
@@ -164,47 +203,26 @@ impl Stack {
         let pixel_count = first.width as usize * first.height as usize;
         let workers = worker_count(pixel_count, pixel_count);
         let chunk_pixels = pixel_count.div_ceil(workers);
+        macro_rules! project_variant {
+            ($variant:ident, $stride:expr, $reduce:expr, $max:expr) => {{
+                let slices: Vec<&_> = sources
+                    .iter()
+                    .map(|plane| match &plane.samples {
+                        Samples::$variant(values) => values.as_slice(),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                reduce_chunks($max, workers, chunk_pixels * $stride, &slices, &$reduce);
+            }};
+        }
         match &mut maximum.samples {
-            Samples::Gray16(max) => {
-                let slices: Vec<&[u16]> = sources
-                    .iter()
-                    .map(|plane| match &plane.samples {
-                        Samples::Gray16(values) => values.as_slice(),
-                        _ => unreachable!(),
-                    })
-                    .collect();
-                reduce_chunks(max, workers, chunk_pixels, &slices, &max_slice_ord);
-            }
-            Samples::Gray8(max) => {
-                let slices: Vec<&[u8]> = sources
-                    .iter()
-                    .map(|plane| match &plane.samples {
-                        Samples::Gray8(values) => values.as_slice(),
-                        _ => unreachable!(),
-                    })
-                    .collect();
-                reduce_chunks(max, workers, chunk_pixels, &slices, &max_slice_ord);
-            }
-            Samples::Rgb8(max) => {
-                let slices: Vec<&[u8]> = sources
-                    .iter()
-                    .map(|plane| match &plane.samples {
-                        Samples::Rgb8(values) => values.as_slice(),
-                        _ => unreachable!(),
-                    })
-                    .collect();
-                reduce_chunks(max, workers, chunk_pixels * 3, &slices, &max_slice_ord);
-            }
-            Samples::Gray32(max) => {
-                let slices: Vec<&[f32]> = sources
-                    .iter()
-                    .map(|plane| match &plane.samples {
-                        Samples::Gray32(values) => values.as_slice(),
-                        _ => unreachable!(),
-                    })
-                    .collect();
-                reduce_chunks(max, workers, chunk_pixels, &slices, &max_slice_f32);
-            }
+            Samples::Gray16(max) => project_variant!(Gray16, 1, max_slice_ord, max),
+            Samples::Gray8(max) => project_variant!(Gray8, 1, max_slice_ord, max),
+            Samples::Rgb8(max) => project_variant!(Rgb8, 3, max_slice_ord, max),
+            Samples::Rgb16(max) => project_variant!(Rgb16, 3, max_slice_ord, max),
+            Samples::Rgba8(max) => project_variant!(Rgba8, 4, max_slice_ord, max),
+            Samples::Rgba16(max) => project_variant!(Rgba16, 4, max_slice_ord, max),
+            Samples::Gray32(max) => project_variant!(Gray32, 1, max_slice_f32, max),
         }
         Some(maximum)
     }
@@ -222,8 +240,8 @@ fn worker_count(pixel_count: usize, units: usize) -> usize {
 
 fn sample_len(samples: &Samples) -> usize {
     match samples {
-        Samples::Gray8(values) | Samples::Rgb8(values) => values.len(),
-        Samples::Gray16(values) => values.len(),
+        Samples::Gray8(values) | Samples::Rgb8(values) | Samples::Rgba8(values) => values.len(),
+        Samples::Gray16(values) | Samples::Rgb16(values) | Samples::Rgba16(values) => values.len(),
         Samples::Gray32(values) => values.len(),
     }
 }
@@ -279,52 +297,38 @@ fn reduce_chunks<T: Send + Sync>(
 }
 
 fn combine(maximum: &mut Plane, plane: &Plane) -> Result<(), ImageError> {
-    match (&mut maximum.samples, &plane.samples) {
-        (Samples::Gray16(max), Samples::Gray16(next)) => {
-            let len = max.len().min(next.len());
-            let workers = worker_count(len, len);
-            reduce_chunks(
-                &mut max[..len],
-                workers,
-                len.div_ceil(workers),
-                &[&next[..len]],
-                &max_slice_ord,
-            );
-        }
-        (Samples::Gray8(max), Samples::Gray8(next)) => {
-            let len = max.len().min(next.len());
-            let workers = worker_count(len, len);
-            reduce_chunks(
-                &mut max[..len],
-                workers,
-                len.div_ceil(workers),
-                &[&next[..len]],
-                &max_slice_ord,
-            );
-        }
-        (Samples::Rgb8(max), Samples::Rgb8(next)) => {
-            let len = max.len().min(next.len());
-            let pixels = len / 3;
+    macro_rules! combine_slices {
+        ($max:expr, $next:expr, $stride:expr, $reduce:expr) => {{
+            let len = $max.len().min($next.len());
+            let pixels = len / $stride;
             let workers = worker_count(pixels, pixels);
-            let chunk_elems = pixels.div_ceil(workers) * 3;
+            let chunk_elems = pixels.div_ceil(workers) * $stride;
             reduce_chunks(
-                &mut max[..len],
+                &mut $max[..len],
                 workers,
                 chunk_elems,
-                &[&next[..len]],
-                &max_slice_ord,
+                &[&$next[..len]],
+                &$reduce,
             );
+        }};
+    }
+    match (&mut maximum.samples, &plane.samples) {
+        (Samples::Gray16(max), Samples::Gray16(next)) => {
+            combine_slices!(max, next, 1, max_slice_ord)
+        }
+        (Samples::Gray8(max), Samples::Gray8(next)) => combine_slices!(max, next, 1, max_slice_ord),
+        (Samples::Rgb8(max), Samples::Rgb8(next)) => combine_slices!(max, next, 3, max_slice_ord),
+        (Samples::Rgb16(max), Samples::Rgb16(next)) => {
+            combine_slices!(max, next, 3, max_slice_ord)
+        }
+        (Samples::Rgba8(max), Samples::Rgba8(next)) => {
+            combine_slices!(max, next, 4, max_slice_ord)
+        }
+        (Samples::Rgba16(max), Samples::Rgba16(next)) => {
+            combine_slices!(max, next, 4, max_slice_ord)
         }
         (Samples::Gray32(max), Samples::Gray32(next)) => {
-            let len = max.len().min(next.len());
-            let workers = worker_count(len, len);
-            reduce_chunks(
-                &mut max[..len],
-                workers,
-                len.div_ceil(workers),
-                &[&next[..len]],
-                &max_slice_f32,
-            );
+            combine_slices!(max, next, 1, max_slice_f32)
         }
         _ => {
             return Err(ImageError::Unsupported(
@@ -392,9 +396,19 @@ fn read_plane(
         (ColorType::RGB(8), DecodingResult::U8(values)) if values.len() == count * 3 => {
             Samples::Rgb8(values)
         }
+        (ColorType::RGB(16), DecodingResult::U16(values)) if values.len() == count * 3 => {
+            Samples::Rgb16(values)
+        }
+        (ColorType::RGBA(8), DecodingResult::U8(values)) if values.len() == count * 4 => {
+            Samples::Rgba8(values)
+        }
+        (ColorType::RGBA(16), DecodingResult::U16(values)) if values.len() == count * 4 => {
+            Samples::Rgba16(values)
+        }
         _ => {
             return Err(ImageError::Unsupported(
-                "expected 8/16-bit unsigned grayscale, float32 grayscale or RGB8".into(),
+                "expected 8/16-bit unsigned grayscale, float32 grayscale, RGB8/16, or RGBA8/16"
+                    .into(),
             ))
         }
     };
@@ -490,10 +504,34 @@ pub fn open_u16_stack(path: &Path) -> Result<Stack, ImageError> {
 }
 
 pub(crate) fn open_tiff_stack(path: &Path) -> Result<Stack, ImageError> {
-    if let Some(stack) = try_open_fast_tiff_stack(path)? {
+    let io_error = |source| ImageError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let meta = fs::metadata(path).map_err(io_error)?;
+    if !meta.is_file() {
+        return Err(ImageError::Unsupported("expected a regular file".into()));
+    }
+    let file = File::open(path).map_err(io_error)?;
+    open_tiff_stack_from_file(path, file, meta.len(), None)
+}
+
+pub(crate) fn open_tiff_stack_from_file(
+    path: &Path,
+    mut file: File,
+    file_len: u64,
+    prefix: Option<[u8; 4]>,
+) -> Result<Stack, ImageError> {
+    if let Some(stack) = try_open_fast_tiff_stack_from_file(path, &mut file, file_len, prefix)? {
         return Ok(stack);
     }
-    let mut decoder = decoder(path)?;
+    let io_error = |source| ImageError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+    let input = BufReader::with_capacity(64 * 1024, file);
+    let mut decoder = Decoder::new(input).map_err(decoder_error)?;
     let metadata = description(&mut decoder);
     let calibration = calibration(&mut decoder, &metadata);
     let first = read_plane(&mut decoder, None)?;
@@ -881,26 +919,28 @@ fn decode_fast_plane(
     })
 }
 
-fn try_open_fast_tiff_stack(path: &Path) -> Result<Option<Stack>, ImageError> {
+fn try_open_fast_tiff_stack_from_file(
+    path: &Path,
+    file: &mut File,
+    file_len: u64,
+    prefix: Option<[u8; 4]>,
+) -> Result<Option<Stack>, ImageError> {
     let io_error = |source| ImageError::Io {
         path: path.to_owned(),
         source,
     };
-    let meta = fs::metadata(path).map_err(io_error)?;
-    if !meta.is_file() {
-        return Err(ImageError::Unsupported("expected a regular file".into()));
-    }
-    let file_len = meta.len();
     if !(8..=MAX_FAST_FILE_BYTES).contains(&file_len) {
         return Ok(None);
     }
     let Ok(len_usize) = usize::try_from(file_len) else {
         return Ok(None);
     };
-    let mut file = File::open(path).map_err(io_error)?;
     let mut bytes = Vec::new();
     if bytes.try_reserve_exact(len_usize).is_err() {
         return Ok(None);
+    }
+    if let Some(magic) = prefix {
+        bytes.extend_from_slice(&magic);
     }
     file.read_to_end(&mut bytes).map_err(io_error)?;
     if bytes.len() < 8 {
@@ -1197,6 +1237,9 @@ pub fn write_tiff(
         Samples::Gray16(values) => encode::<Gray16>(writer, plane, calibration, values),
         Samples::Gray32(values) => encode::<Gray32Float>(writer, plane, calibration, values),
         Samples::Rgb8(values) => encode::<RGB8>(writer, plane, calibration, values),
+        Samples::Rgb16(values) => encode::<RGB16>(writer, plane, calibration, values),
+        Samples::Rgba8(values) => encode::<RGBA8>(writer, plane, calibration, values),
+        Samples::Rgba16(values) => encode::<RGBA16>(writer, plane, calibration, values),
     }
 }
 

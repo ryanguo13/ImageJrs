@@ -11,9 +11,10 @@ mod desktop;
 #[allow(dead_code)]
 mod selection;
 
-use desktop::automation::AutomationOutcome;
+use desktop::automation::{AutomationOutcome, summarize_and_save_capture};
 use eframe::egui;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::Duration;
 
 struct DesktopSmoke {
@@ -21,6 +22,7 @@ struct DesktopSmoke {
     command_path: PathBuf,
     ack_path: PathBuf,
     pending_load: bool,
+    pending_capture: Option<(mpsc::Receiver<egui::ColorImage>, Option<PathBuf>)>,
     pending_ack: Option<Result<String, String>>,
 }
 
@@ -32,6 +34,12 @@ impl eframe::App for DesktopSmoke {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if let Some(outcome) = self.pending_ack.take() {
             write_ack(&self.ack_path, outcome);
+        } else if let Some((rx, save_path)) = &self.pending_capture {
+            if let Ok(image) = rx.try_recv() {
+                let result = summarize_and_save_capture(&image, save_path.as_deref());
+                self.pending_capture = None;
+                write_ack(&self.ack_path, result);
+            }
         } else if !self.pending_load
             && let Ok(command) = std::fs::read_to_string(&self.command_path)
         {
@@ -42,6 +50,9 @@ impl eframe::App for DesktopSmoke {
                 }
                 Ok(AutomationOutcome::WaitForLoad) => {
                     self.pending_load = true;
+                }
+                Ok(AutomationOutcome::WaitForCapture { rx, save_path }) => {
+                    self.pending_capture = Some((rx, save_path));
                 }
                 Ok(AutomationOutcome::Quit(message)) => {
                     write_ack(&self.ack_path, Ok(message));
@@ -58,8 +69,15 @@ impl eframe::App for DesktopSmoke {
             self.pending_load = false;
             self.pending_ack = Some(self.desktop.open_outcome());
         }
+        if let Some((rx, save_path)) = &self.pending_capture
+            && let Ok(image) = rx.try_recv()
+        {
+            let result = summarize_and_save_capture(&image, save_path.as_deref());
+            self.pending_capture = None;
+            write_ack(&self.ack_path, result);
+        }
 
-        if self.pending_ack.is_some() || self.pending_load {
+        if self.pending_ack.is_some() || self.pending_load || self.pending_capture.is_some() {
             ui.ctx().request_repaint();
         } else {
             ui.ctx().request_repaint_after(Duration::from_millis(4));
@@ -94,6 +112,10 @@ fn main() -> eframe::Result {
             .with_min_inner_size([420.0, 91.0])
             .with_max_inner_size([1100.0, 430.0])
             .with_position([24.0, 24.0]),
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            vsync: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     eframe::run_native(
@@ -105,6 +127,7 @@ fn main() -> eframe::Result {
                 command_path,
                 ack_path,
                 pending_load: false,
+                pending_capture: None,
                 pending_ack: None,
             }))
         }),

@@ -40,7 +40,7 @@ impl Plane {
                         .intensities()
                         .map(|value| if value > black { 255 } else { 0 })
                         .collect(),
-                    Samples::Gray16(_) => {
+                    Samples::Gray16(_) | Samples::Rgb16(_) | Samples::Rgba16(_) => {
                         let scale = 256.0 / (white - black + 1.0);
                         self.intensities()
                             .map(|value| ((value - black) * scale).round() as u8)
@@ -52,7 +52,7 @@ impl Plane {
                             .map(|value| ((value - black) * scale).round() as u8)
                             .collect()
                     }
-                    Samples::Rgb8(_) => self
+                    Samples::Rgb8(_) | Samples::Rgba8(_) => self
                         .intensities()
                         .map(|value| value.round() as u8)
                         .collect(),
@@ -110,8 +110,11 @@ impl Plane {
             }
             Operation::Gaussian(sigma) if sigma.is_finite() && (0.1..=64.0).contains(&sigma) => {
                 let accuracy = match self.samples {
-                    Samples::Gray8(_) | Samples::Rgb8(_) => 0.002,
-                    Samples::Gray16(_) | Samples::Gray32(_) => 0.0002,
+                    Samples::Gray8(_) | Samples::Rgb8(_) | Samples::Rgba8(_) => 0.002,
+                    Samples::Gray16(_)
+                    | Samples::Gray32(_)
+                    | Samples::Rgb16(_)
+                    | Samples::Rgba16(_) => 0.0002,
                 };
                 self.map_components(selection, |input, output| {
                     gaussian(input, output, self.width as usize, sigma, accuracy)
@@ -152,15 +155,24 @@ impl Plane {
             (sy * w + sx) as usize
         };
         let indices = || (0..width as usize * height as usize).map(source_index);
+        let permute_stride = |values: &[u8], stride: usize| -> Vec<u8> {
+            indices()
+                .flat_map(|i| values[i * stride..i * stride + stride].iter().copied())
+                .collect()
+        };
+        let permute_stride_u16 = |values: &[u16], stride: usize| -> Vec<u16> {
+            indices()
+                .flat_map(|i| values[i * stride..i * stride + stride].iter().copied())
+                .collect()
+        };
         let samples = match &self.samples {
             Samples::Gray8(values) => Samples::Gray8(indices().map(|i| values[i]).collect()),
             Samples::Gray16(values) => Samples::Gray16(indices().map(|i| values[i]).collect()),
             Samples::Gray32(values) => Samples::Gray32(indices().map(|i| values[i]).collect()),
-            Samples::Rgb8(values) => Samples::Rgb8(
-                indices()
-                    .flat_map(|i| values[i * 3..i * 3 + 3].iter().copied())
-                    .collect(),
-            ),
+            Samples::Rgb8(values) => Samples::Rgb8(permute_stride(values, 3)),
+            Samples::Rgb16(values) => Samples::Rgb16(permute_stride_u16(values, 3)),
+            Samples::Rgba8(values) => Samples::Rgba8(permute_stride(values, 4)),
+            Samples::Rgba16(values) => Samples::Rgba16(permute_stride_u16(values, 4)),
         };
         Ok(Plane {
             width,
@@ -197,6 +209,9 @@ impl Plane {
             (Samples::Gray16(dest), Samples::Gray16(source)) => copy_rows!(dest, source, 1),
             (Samples::Gray32(dest), Samples::Gray32(source)) => copy_rows!(dest, source, 1),
             (Samples::Rgb8(dest), Samples::Rgb8(source)) => copy_rows!(dest, source, 3),
+            (Samples::Rgb16(dest), Samples::Rgb16(source)) => copy_rows!(dest, source, 3),
+            (Samples::Rgba8(dest), Samples::Rgba8(source)) => copy_rows!(dest, source, 4),
+            (Samples::Rgba16(dest), Samples::Rgba16(source)) => copy_rows!(dest, source, 4),
             _ => return Err(invalid("paste requires matching image types")),
         }
         Ok(target)
@@ -249,19 +264,34 @@ impl Plane {
                     .map(|value| value as f32)
                     .collect(),
             ),
-            Samples::Rgb8(values) => {
-                let mut rgb = values.clone();
-                for component in 0..3 {
-                    let input = values
-                        .chunks_exact(3)
-                        .map(|pixel| f64::from(pixel[component]))
-                        .collect();
-                    for (target, value) in rgb.chunks_exact_mut(3).zip(map(input)) {
-                        target[component] = value.round() as u8;
-                    }
-                }
-                Samples::Rgb8(rgb)
-            }
+            Samples::Rgb8(values) => Samples::Rgb8(map_rgb_components(
+                values,
+                3,
+                f64::from,
+                |v| v.round() as u8,
+                &map,
+            )),
+            Samples::Rgb16(values) => Samples::Rgb16(map_rgb_components(
+                values,
+                3,
+                f64::from,
+                |v| v.round() as u16,
+                &map,
+            )),
+            Samples::Rgba8(values) => Samples::Rgba8(map_rgb_components(
+                values,
+                4,
+                f64::from,
+                |v| v.round() as u8,
+                &map,
+            )),
+            Samples::Rgba16(values) => Samples::Rgba16(map_rgb_components(
+                values,
+                4,
+                f64::from,
+                |v| v.round() as u16,
+                &map,
+            )),
         };
         Ok(self.with_samples(samples))
     }
@@ -348,6 +378,26 @@ impl Plane {
 pub struct Particle {
     pub count: u64,
     pub bounds: RectRoi,
+}
+
+fn map_rgb_components<T: Copy>(
+    values: &[T],
+    stride: usize,
+    to_f64: impl Fn(T) -> f64,
+    from_f64: impl Fn(f64) -> T,
+    map: &impl Fn(Vec<f64>) -> Vec<f64>,
+) -> Vec<T> {
+    let mut out = values.to_vec();
+    for component in 0..3 {
+        let input = values
+            .chunks_exact(stride)
+            .map(|pixel| to_f64(pixel[component]))
+            .collect();
+        for (target, value) in out.chunks_exact_mut(stride).zip(map(input)) {
+            target[component] = from_f64(value);
+        }
+    }
+    out
 }
 
 fn selected(selection: Option<&Selection>, width: u32, index: usize) -> bool {

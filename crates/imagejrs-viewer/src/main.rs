@@ -26,6 +26,10 @@ fn main() -> eframe::Result {
                     .with_min_inner_size([420.0, 91.0])
                     .with_max_inner_size([1100.0, 430.0])
                     .with_position([24.0, 24.0]),
+                glow_options: eframe::egui_glow::GlowConfiguration {
+                    vsync: false,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             Box::new(move |cc| Ok(Box::new(desktop::Desktop::new(&cc.egui_ctx, path)))),

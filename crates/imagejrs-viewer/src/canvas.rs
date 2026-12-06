@@ -85,47 +85,51 @@ impl Contrast {
     }
 
     pub fn for_plane(plane: &Plane) -> Self {
-        if matches!(plane.samples(), Samples::Gray8(_) | Samples::Rgb8(_)) {
+        if matches!(
+            plane.samples(),
+            Samples::Gray8(_) | Samples::Rgb8(_) | Samples::Rgba8(_)
+        ) {
             return Self::from_levels(0, 255);
         }
-        let Some(pixels) = plane.gray16() else {
+        let (mut black, mut white) = (FULL, 0);
+        if !u16_bounds(plane, &mut black, &mut white) {
             return Self::default();
-        };
-        Self::for_u16_values(pixels.iter().copied())
+        }
+        finalize_u16_bounds(black, white)
     }
 
     pub fn for_stack(stack: &Stack) -> Self {
-        if let Some((low, high)) = stack.display_range {
-            return Self::from_levels(low, high);
-        }
-        let first = stack.plane(0, 0, 0).expect("nonempty stack");
-        let contrast = Self::for_plane(first);
-        if contrast.levels() == (0, FULL) && stack.planes().len() > 1 && first.gray16().is_some() {
-            Self::for_u16_values(
-                stack
-                    .planes()
-                    .iter()
-                    .filter_map(Plane::gray16)
-                    .flatten()
-                    .copied(),
-            )
-        } else {
-            contrast
-        }
+        Self::for_channel(stack, 0).unwrap_or_else(|| {
+            if let Some((low, high)) = stack.display_range {
+                Self::from_levels(low, high)
+            } else {
+                Self::default()
+            }
+        })
     }
 
-    fn for_u16_values(pixels: impl Iterator<Item = u16>) -> Self {
-        let (mut black, mut white) = (FULL, 0);
-        for sample in pixels {
-            black = black.min(sample);
-            white = white.max(sample);
+    pub fn for_channel(stack: &Stack, channel: usize) -> Option<Self> {
+        if let Some((low, high)) = stack.display_range {
+            return Some(Self::from_levels(low, high));
         }
-        if black < white {
-            Self { black, white }
-        } else if white != 0 && black == white {
-            Self { black: 0, white }
+        let first = stack.plane(channel, 0, 0)?;
+        if stack.axes.slices * stack.axes.frames > 1
+            && matches!(
+                first.samples(),
+                Samples::Gray16(_) | Samples::Rgb16(_) | Samples::Rgba16(_)
+            )
+        {
+            let (mut black, mut white) = (FULL, 0);
+            for frame in 0..stack.axes.frames {
+                for slice in 0..stack.axes.slices {
+                    if let Some(plane) = stack.plane(channel, slice, frame) {
+                        u16_bounds(plane, &mut black, &mut white);
+                    }
+                }
+            }
+            Some(finalize_u16_bounds(black, white))
         } else {
-            Self::default()
+            Some(Self::for_plane(first))
         }
     }
 
@@ -204,6 +208,7 @@ impl SmallDisplayCache {
 struct U16DisplayCache {
     key: DisplayKey,
     table: Box<[Color32; 65536]>,
+    rgb_u8: Box<[u8; 65536]>,
 }
 
 impl U16DisplayCache {
@@ -217,7 +222,11 @@ impl U16DisplayCache {
             .into_boxed_slice()
             .try_into()
             .unwrap_or_else(|_| unreachable!());
-        let mut cache = Self { key, table };
+        let rgb_u8: Box<[u8; 65536]> = vec![0u8; 65536]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        let mut cache = Self { key, table, rgb_u8 };
         cache.populate(key, lut_palette, contrast, threshold);
         cache
     }
@@ -236,13 +245,16 @@ impl U16DisplayCache {
         let black_usize = usize::from(black);
         let white_usize = usize::from(white);
         self.table[..black_usize].fill(lut_palette[0]);
+        self.rgb_u8[..black_usize].fill(0);
         for value in black..=white {
             let offset = u32::from(value - black);
-            let gray = ((offset * 255 + half_span) / span) as usize;
-            self.table[usize::from(value)] = lut_palette[gray];
+            let gray = ((offset * 255 + half_span) / span) as u8;
+            self.rgb_u8[usize::from(value)] = gray;
+            self.table[usize::from(value)] = lut_palette[usize::from(gray)];
         }
         if white_usize < usize::from(FULL) {
             self.table[white_usize + 1..].fill(lut_palette[255]);
+            self.rgb_u8[white_usize + 1..].fill(255);
         }
         if let Some((low, high)) = threshold
             && !low.is_nan()
@@ -273,13 +285,13 @@ impl DisplayCache {
         lut: Lut,
         threshold: Option<(f64, f64)>,
         needs_u16: bool,
-    ) -> (&SmallDisplayCache, Option<&[Color32; 65536]>) {
+    ) -> (&SmallDisplayCache, Option<&U16DisplayCache>) {
         let key = DisplayKey::new(contrast, lut, threshold);
         if self.small.as_ref().is_none_or(|cache| cache.key != key) {
             self.small = Some(SmallDisplayCache::build(key, contrast, lut, threshold));
         }
         let small = self.small.as_ref().expect("small LUT cache initialized");
-        let u16_table = if needs_u16 {
+        let u16_cache = if needs_u16 {
             let cache = match &mut self.u16 {
                 Some(cache) => {
                     if cache.key != key {
@@ -294,11 +306,11 @@ impl DisplayCache {
                     threshold,
                 )),
             };
-            Some(&*cache.table)
+            Some(&*cache)
         } else {
             None
         };
-        (small, u16_table)
+        (small, u16_cache)
     }
 }
 
@@ -313,6 +325,7 @@ pub struct Canvas {
     scale: f32,
     fit_scale: f32,
     rectangle_tool: bool,
+    rectangle_suppressed: bool,
     pan_tool: bool,
     wheel_zooms: bool,
     drag: Option<RectangleDrag>,
@@ -365,6 +378,14 @@ impl Canvas {
             self.drag = None;
             self.rectangle_tool = rectangle;
         }
+    }
+
+    pub fn set_rectangle_suppressed(&mut self, suppressed: bool) {
+        self.rectangle_suppressed = suppressed;
+    }
+
+    pub fn cancel_rectangle_drag(&mut self) {
+        self.drag = None;
     }
 
     pub fn zoom(&mut self, factor: f32) {
@@ -443,8 +464,11 @@ impl Canvas {
         let size = [plane.width() as usize, plane.height() as usize];
         let max_side = ctx.input(|input| input.max_texture_side);
         let float_range = plane_float_range(plane);
-        let needs_u16 = matches!(plane.samples(), Samples::Gray16(_));
-        let (small, u16_table) = self
+        let needs_u16 = matches!(
+            plane.samples(),
+            Samples::Gray16(_) | Samples::Rgb16(_) | Samples::Rgba16(_)
+        );
+        let (small, u16_cache) = self
             .display_cache
             .ensure(contrast, lut, threshold, needs_u16);
         let mut tile_count = 0;
@@ -463,7 +487,7 @@ impl Canvas {
                 threshold,
                 float_range,
                 small,
-                u16_table,
+                u16_cache,
             );
             upload_tile(&mut self.tiles, &self.tile_buffers, ctx, index);
         }
@@ -495,7 +519,10 @@ impl Canvas {
             .iter()
             .zip(self.composite_caches.iter_mut())
             .map(|(&(plane, contrast, lut), cache)| {
-                let needs_u16 = matches!(plane.samples(), Samples::Gray16(_));
+                let needs_u16 = matches!(
+                    plane.samples(),
+                    Samples::Gray16(_) | Samples::Rgb16(_) | Samples::Rgba16(_)
+                );
                 cache.ensure(contrast, lut, None, needs_u16)
             })
             .collect();
@@ -504,7 +531,7 @@ impl Canvas {
             tile_count = index + 1;
             let pixels = tile_pixels_mut(&mut self.tile_buffers, index, width, height);
             let (plane0, contrast0, _) = channels[0];
-            let (small0, u16_table0) = tables[0];
+            let (small0, u16_cache0) = tables[0];
             fill_tile_pixels::<false>(
                 pixels,
                 plane0,
@@ -517,9 +544,9 @@ impl Canvas {
                 None,
                 float_ranges[0],
                 small0,
-                u16_table0,
+                u16_cache0,
             );
-            for ((&(plane, contrast, _), &float_range), &(small, u16_table)) in channels[1..]
+            for ((&(plane, contrast, _), &float_range), &(small, u16_cache)) in channels[1..]
                 .iter()
                 .zip(&float_ranges[1..])
                 .zip(&tables[1..])
@@ -539,9 +566,23 @@ impl Canvas {
                     None,
                     float_range,
                     small,
-                    u16_table,
+                    u16_cache,
                 );
             }
+            upload_tile(&mut self.tiles, &self.tile_buffers, ctx, index);
+        }
+        self.tiles.truncate(tile_count);
+        self.tile_buffers.truncate(tile_count);
+    }
+
+    pub fn update_black_display(&mut self, ctx: &egui::Context, width: usize, height: usize) {
+        let size = [width, height];
+        let max_side = ctx.input(|input| input.max_texture_side);
+        let mut tile_count = 0;
+        for (index, (_, [tile_w, tile_h])) in tiles(size, max_side).enumerate() {
+            tile_count = index + 1;
+            let pixels = tile_pixels_mut(&mut self.tile_buffers, index, tile_w, tile_h);
+            pixels.fill(Color32::BLACK);
             upload_tile(&mut self.tiles, &self.tile_buffers, ctx, index);
         }
         self.tiles.truncate(tile_count);
@@ -628,13 +669,19 @@ impl Canvas {
             ui.ctx().request_repaint();
         }
         let image = Rect::from_center_size(viewport.center() + self.pan, size * self.scale);
-        let completed = if self.rectangle_tool {
+        let completed = if self.rectangle_tool && !self.rectangle_suppressed {
             self.rectangle_input(ui, image, viewport, size, selection)
         } else {
             None
         };
         let painter = ui.painter_at(viewport);
         painter.rect_filled(viewport, 0.0, Color32::from_gray(26));
+        if matches!(plane.samples(), Samples::Rgba8(_) | Samples::Rgba16(_)) {
+            let visible_image = image.intersect(viewport);
+            if visible_image.is_positive() {
+                paint_alpha_checkerboard(&ui.painter_at(visible_image), visible_image);
+            }
+        }
         let max_side = ui.input(|input| input.max_texture_side);
         let dims = [plane.width() as usize, plane.height() as usize];
         for (texture, ([x, y], [width, height])) in self.tiles.iter().zip(tiles(dims, max_side)) {
@@ -652,55 +699,17 @@ impl Canvas {
             )
             .widget_info(|| WidgetInfo::labeled(Role::Image, true, "TIFF image"));
         }
-        let visible_roi = self
-            .drag
-            .as_ref()
-            .map(|drag| drag.roi(size))
-            .or(completed)
-            .or(selection);
+        let visible_roi = if self.rectangle_suppressed {
+            selection
+        } else {
+            self.drag
+                .as_ref()
+                .map(|drag| drag.roi(size))
+                .or(completed)
+                .or(selection)
+        };
         if let Some(roi) = visible_roi {
-            let outline = Rect::from_min_max(
-                image.min + vec2(roi.x0 as f32, roi.y0 as f32) * self.scale,
-                image.min + vec2(roi.x1 as f32, roi.y1 as f32) * self.scale,
-            );
-            let visible = outline.intersect(viewport);
-            if visible.is_positive() {
-                painter.rect_stroke(
-                    outline,
-                    0.0,
-                    Stroke::new(3.0, Color32::BLACK),
-                    StrokeKind::Middle,
-                );
-                if self.edit_selection && self.rectangle_tool {
-                    for corner in [
-                        outline.left_top(),
-                        outline.right_top(),
-                        outline.left_bottom(),
-                        outline.right_bottom(),
-                    ] {
-                        let handle = Rect::from_center_size(corner, Vec2::splat(5.0));
-                        painter.rect_filled(handle, 0.0, Color32::YELLOW);
-                        painter.rect_stroke(
-                            handle,
-                            0.0,
-                            Stroke::new(1.0, Color32::BLACK),
-                            StrokeKind::Inside,
-                        );
-                    }
-                }
-                painter.rect_stroke(
-                    outline,
-                    0.0,
-                    Stroke::new(1.5, Color32::YELLOW),
-                    StrokeKind::Middle,
-                );
-                ui.interact(
-                    visible,
-                    response.id.with("rectangle selection"),
-                    Sense::hover(),
-                )
-                .widget_info(|| WidgetInfo::labeled(Role::Image, true, "Rectangle selection"));
-            }
+            self.paint_rectangle_roi(ui, &painter, image, viewport, response.id, roi);
         }
         let probe = pointer
             .and_then(|point| source_coordinate(image, size, point))
@@ -711,6 +720,87 @@ impl Canvas {
             clicked: response.clicked(),
             image,
             viewport,
+        }
+    }
+
+    pub fn handle_rectangle_input(
+        &mut self,
+        ui: &egui::Ui,
+        image: Rect,
+        viewport: Rect,
+        plane: &Plane,
+        selection: Option<RectRoi>,
+    ) -> Option<RectRoi> {
+        if !self.rectangle_tool {
+            return None;
+        }
+        let size = vec2(plane.width() as f32, plane.height() as f32);
+        let completed = self.rectangle_input(ui, image, viewport, size, selection);
+        let visible_roi = self.drag.as_ref().map(|drag| drag.roi(size)).or(completed);
+        if let Some(roi) = visible_roi {
+            let painter = ui.painter_at(viewport);
+            self.paint_rectangle_roi(
+                ui,
+                &painter,
+                image,
+                viewport,
+                ui.scope_id().with("deferred rectangle selection"),
+                roi,
+            );
+        }
+        completed
+    }
+
+    fn paint_rectangle_roi(
+        &self,
+        ui: &egui::Ui,
+        painter: &egui::Painter,
+        image: Rect,
+        viewport: Rect,
+        widget_id: egui::Id,
+        roi: RectRoi,
+    ) {
+        let outline = Rect::from_min_max(
+            image.min + vec2(roi.x0 as f32, roi.y0 as f32) * self.scale,
+            image.min + vec2(roi.x1 as f32, roi.y1 as f32) * self.scale,
+        );
+        let visible = outline.intersect(viewport);
+        if visible.is_positive() {
+            painter.rect_stroke(
+                outline,
+                0.0,
+                Stroke::new(3.0, Color32::BLACK),
+                StrokeKind::Middle,
+            );
+            if self.edit_selection && self.rectangle_tool {
+                for corner in [
+                    outline.left_top(),
+                    outline.right_top(),
+                    outline.left_bottom(),
+                    outline.right_bottom(),
+                ] {
+                    let handle = Rect::from_center_size(corner, Vec2::splat(5.0));
+                    painter.rect_filled(handle, 0.0, Color32::YELLOW);
+                    painter.rect_stroke(
+                        handle,
+                        0.0,
+                        Stroke::new(1.0, Color32::BLACK),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+            painter.rect_stroke(
+                outline,
+                0.0,
+                Stroke::new(1.5, Color32::YELLOW),
+                StrokeKind::Middle,
+            );
+            ui.interact(
+                visible,
+                widget_id.with("rectangle selection"),
+                Sense::hover(),
+            )
+            .widget_info(|| WidgetInfo::labeled(Role::Image, true, "Rectangle selection"));
         }
     }
 
@@ -810,6 +900,60 @@ impl Canvas {
     }
 }
 
+fn u16_bounds(plane: &Plane, black: &mut u16, white: &mut u16) -> bool {
+    match plane.samples() {
+        Samples::Gray16(pixels) | Samples::Rgb16(pixels) => {
+            for &sample in pixels {
+                *black = (*black).min(sample);
+                *white = (*white).max(sample);
+            }
+            true
+        }
+        Samples::Rgba16(pixels) => {
+            for px in pixels.as_chunks::<4>().0 {
+                for &sample in &px[..3] {
+                    *black = (*black).min(sample);
+                    *white = (*white).max(sample);
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn finalize_u16_bounds(black: u16, white: u16) -> Contrast {
+    if black < white {
+        Contrast { black, white }
+    } else if white != 0 && black == white {
+        Contrast { black: 0, white }
+    } else {
+        Contrast::default()
+    }
+}
+
+fn paint_alpha_checkerboard(painter: &egui::Painter, rect: Rect) {
+    const DARK: Color32 = Color32::from_gray(52);
+    const LIGHT: Color32 = Color32::from_gray(78);
+    let cell = (rect.width().max(rect.height()) / 256.0).max(12.0);
+    painter.rect_filled(rect, 0.0, DARK);
+    let cols = (rect.width() / cell).ceil() as usize;
+    let rows = (rect.height() / cell).ceil() as usize;
+    let mut mesh = egui::Mesh::default();
+    for row in 0..rows {
+        let y0 = rect.min.y + row as f32 * cell;
+        let y1 = (y0 + cell).min(rect.max.y);
+        for col in (row % 2..cols).step_by(2) {
+            let x0 = rect.min.x + col as f32 * cell;
+            let x1 = (x0 + cell).min(rect.max.x);
+            mesh.add_colored_rect(Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)), LIGHT);
+        }
+    }
+    if !mesh.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
 fn plane_float_range(plane: &Plane) -> (f64, f64) {
     match plane.samples() {
         Samples::Gray32(values) => {
@@ -885,6 +1029,11 @@ fn write_or_blend<const BLEND: bool>(dst: &mut Color32, color: Color32) {
     }
 }
 
+#[inline]
+fn rgb_in_threshold(r: f64, g: f64, b: f64, threshold: Option<(f64, f64)>) -> bool {
+    threshold.is_some_and(|(low, high)| (low..=high).contains(&((r + g + b) / 3.0)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fill_tile_pixels<const BLEND: bool>(
     pixels: &mut [Color32],
@@ -898,7 +1047,7 @@ fn fill_tile_pixels<const BLEND: bool>(
     threshold: Option<(f64, f64)>,
     float_range: (f64, f64),
     small: &SmallDisplayCache,
-    u16_table: Option<&[Color32; 65536]>,
+    u16_cache: Option<&U16DisplayCache>,
 ) {
     match plane.samples() {
         Samples::Gray8(values) => {
@@ -920,7 +1069,9 @@ fn fill_tile_pixels<const BLEND: bool>(
             );
         }
         Samples::Gray16(values) => {
-            let table = u16_table.expect("u16 LUT cache initialized for Gray16");
+            let table = &u16_cache
+                .expect("u16 LUT cache initialized for Gray16")
+                .table;
             fill_tile_rows(
                 pixels,
                 values,
@@ -978,18 +1129,122 @@ fn fill_tile_pixels<const BLEND: bool>(
                 height,
                 plane_width,
                 |src, dst| {
-                    for (d, rgb) in dst.iter_mut().zip(src.as_chunks::<3>().0) {
-                        let &[r, g, b] = rgb;
-                        let color = if let Some((low, high)) = threshold
-                            && (low..=high)
-                                .contains(&((f64::from(r) + f64::from(g) + f64::from(b)) / 3.0))
-                        {
+                    for (d, &[r, g, b]) in dst.iter_mut().zip(src.as_chunks::<3>().0) {
+                        let color = if rgb_in_threshold(
+                            f64::from(r),
+                            f64::from(g),
+                            f64::from(b),
+                            threshold,
+                        ) {
                             THRESHOLD_COLOR
                         } else {
                             Color32::from_rgb(
                                 rgb_u8[usize::from(r)],
                                 rgb_u8[usize::from(g)],
                                 rgb_u8[usize::from(b)],
+                            )
+                        };
+                        write_or_blend::<BLEND>(d, color);
+                    }
+                },
+            );
+        }
+        Samples::Rgb16(values) => {
+            let rgb_u8 = &u16_cache
+                .expect("u16 contrast cache initialized for Rgb16")
+                .rgb_u8;
+            fill_tile_rows(
+                pixels,
+                values,
+                3,
+                x,
+                y,
+                width,
+                height,
+                plane_width,
+                |src, dst| {
+                    for (d, &[r, g, b]) in dst.iter_mut().zip(src.as_chunks::<3>().0) {
+                        let color = if rgb_in_threshold(
+                            f64::from(r),
+                            f64::from(g),
+                            f64::from(b),
+                            threshold,
+                        ) {
+                            THRESHOLD_COLOR
+                        } else {
+                            Color32::from_rgb(
+                                rgb_u8[usize::from(r)],
+                                rgb_u8[usize::from(g)],
+                                rgb_u8[usize::from(b)],
+                            )
+                        };
+                        write_or_blend::<BLEND>(d, color);
+                    }
+                },
+            );
+        }
+        Samples::Rgba8(values) => {
+            let rgb_u8 = &small.rgb_u8;
+            fill_tile_rows(
+                pixels,
+                values,
+                4,
+                x,
+                y,
+                width,
+                height,
+                plane_width,
+                |src, dst| {
+                    for (d, &[r, g, b, a]) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                        let color = if rgb_in_threshold(
+                            f64::from(r),
+                            f64::from(g),
+                            f64::from(b),
+                            threshold,
+                        ) {
+                            THRESHOLD_COLOR
+                        } else {
+                            Color32::from_rgba_unmultiplied(
+                                rgb_u8[usize::from(r)],
+                                rgb_u8[usize::from(g)],
+                                rgb_u8[usize::from(b)],
+                                a,
+                            )
+                        };
+                        write_or_blend::<BLEND>(d, color);
+                    }
+                },
+            );
+        }
+        Samples::Rgba16(values) => {
+            let rgb_u8 = &u16_cache
+                .expect("u16 contrast cache initialized for Rgba16")
+                .rgb_u8;
+            fill_tile_rows(
+                pixels,
+                values,
+                4,
+                x,
+                y,
+                width,
+                height,
+                plane_width,
+                |src, dst| {
+                    for (d, &[r, g, b, a]) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                        let color = if rgb_in_threshold(
+                            f64::from(r),
+                            f64::from(g),
+                            f64::from(b),
+                            threshold,
+                        ) {
+                            THRESHOLD_COLOR
+                        } else {
+                            let a8 = ((u32::from(a) * 255 + 32767) / 65535) as u8;
+                            Color32::from_rgba_unmultiplied(
+                                rgb_u8[usize::from(r)],
+                                rgb_u8[usize::from(g)],
+                                rgb_u8[usize::from(b)],
+                                a8,
                             )
                         };
                         write_or_blend::<BLEND>(d, color);
@@ -1059,6 +1314,66 @@ fn inclusive_pixels((start_x, start_y): Position, (end_x, end_y): Position) -> R
         x1: start_x.max(end_x) + 1,
         y1: start_y.max(end_y) + 1,
     }
+}
+
+pub fn render_composite_plane_rgb8(
+    width: u32,
+    height: u32,
+    channels: &[(&Plane, Contrast, Lut)],
+) -> Plane {
+    let w = width as usize;
+    let h = height as usize;
+    let mut pixels = vec![Color32::BLACK; w * h];
+    let mut cache = DisplayCache::default();
+    for (index, &(plane, contrast, lut)) in channels.iter().enumerate() {
+        if plane.width() != width || plane.height() != height {
+            continue;
+        }
+        let float_range = plane_float_range(plane);
+        let needs_u16 = matches!(
+            plane.samples(),
+            Samples::Gray16(_) | Samples::Rgb16(_) | Samples::Rgba16(_)
+        );
+        let (small, u16_cache) = cache.ensure(contrast, lut, None, needs_u16);
+        if index == 0 {
+            fill_tile_pixels::<false>(
+                &mut pixels,
+                plane,
+                0,
+                0,
+                w,
+                h,
+                w,
+                contrast,
+                None,
+                float_range,
+                small,
+                u16_cache,
+            );
+        } else {
+            fill_tile_pixels::<true>(
+                &mut pixels,
+                plane,
+                0,
+                0,
+                w,
+                h,
+                w,
+                contrast,
+                None,
+                float_range,
+                small,
+                u16_cache,
+            );
+        }
+    }
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for color in pixels {
+        rgb.push(color.r());
+        rgb.push(color.g());
+        rgb.push(color.b());
+    }
+    Plane::from_samples(width, height, Samples::Rgb8(rgb)).expect("valid Rgb8 plane")
 }
 
 #[cfg(test)]
@@ -1184,8 +1499,9 @@ mod tests {
         for contrast in contrasts {
             for lut in luts {
                 for threshold in thresholds {
-                    let (small, u16_table) = cache.ensure(contrast, lut, threshold, true);
-                    let u16_table = u16_table.unwrap();
+                    let (small, u16_cache) = cache.ensure(contrast, lut, threshold, true);
+                    let u16_cache = u16_cache.unwrap();
+                    let u16_table = &u16_cache.table;
                     for value in 0..=u8::MAX {
                         let expected = if let Some((low, high)) = threshold
                             && (low..=high).contains(&f64::from(value))
@@ -1201,12 +1517,14 @@ mod tests {
                         );
                     }
                     for value in 0..=FULL {
+                        let expected_rgb = contrast.display_gray(value).r();
+                        assert_eq!(u16_cache.rgb_u8[usize::from(value)], expected_rgb);
                         let expected = if let Some((low, high)) = threshold
                             && (low..=high).contains(&f64::from(value))
                         {
                             THRESHOLD_COLOR
                         } else {
-                            lut.color(contrast.display_gray(value).r())
+                            lut.color(expected_rgb)
                         };
                         assert_eq!(
                             u16_table[usize::from(value)],
@@ -1343,5 +1661,139 @@ mod tests {
 
         canvas.fit();
         assert!((canvas.scale() - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn contrast_and_rendering_support_rgb16_rgba8_and_rgba16() {
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas::default();
+
+        // Rgb16: min=1000, max=5000 across RGB samples
+        let rgb16 = Plane::from_samples(
+            2,
+            1,
+            Samples::Rgb16(vec![1000, 3000, 5000, 2000, 4000, 1000]),
+        )
+        .unwrap();
+        let c_rgb16 = Contrast::for_plane(&rgb16);
+        assert_eq!(c_rgb16.levels(), (1000, 5000));
+        canvas.update_display_with(&ctx, &rgb16, c_rgb16, Lut::Gray, None);
+        assert!(canvas.display_cache.u16.is_some());
+        assert_eq!(
+            canvas.tile_buffers[0].pixels,
+            vec![
+                Color32::from_rgb(0, 128, 255),
+                Color32::from_rgb(64, 191, 0),
+            ]
+        );
+        ctx.tex_manager().write().take_delta().clear();
+
+        // Rgba8: Contrast::for_plane -> (0, 255), renders with unmultiplied alpha
+        let rgba8 = Plane::from_samples(
+            2,
+            1,
+            Samples::Rgba8(vec![100, 150, 200, 128, 10, 20, 30, 0]),
+        )
+        .unwrap();
+        let c_rgba8 = Contrast::for_plane(&rgba8);
+        assert_eq!(c_rgba8.levels(), (0, 255));
+        canvas.update_display_with(&ctx, &rgba8, c_rgba8, Lut::Gray, None);
+        assert_eq!(
+            canvas.tile_buffers[0].pixels,
+            vec![
+                Color32::from_rgba_unmultiplied(100, 150, 200, 128),
+                Color32::from_rgba_unmultiplied(10, 20, 30, 0),
+            ]
+        );
+        ctx.tex_manager().write().take_delta().clear();
+
+        // Rgba16: Contrast::for_plane ignores alpha=65535 when finding RGB min/max
+        let rgba16 = Plane::from_samples(
+            2,
+            1,
+            Samples::Rgba16(vec![1000, 2000, 3000, 65535, 3000, 1000, 2000, 32768]),
+        )
+        .unwrap();
+        let c_rgba16 = Contrast::for_plane(&rgba16);
+        assert_eq!(c_rgba16.levels(), (1000, 3000));
+        canvas.update_display_with(&ctx, &rgba16, c_rgba16, Lut::Gray, None);
+        let expected_a1 = ((32768u32 * 255 + 32767) / 65535) as u8;
+        assert_eq!(
+            canvas.tile_buffers[0].pixels,
+            vec![
+                Color32::from_rgba_unmultiplied(0, 128, 255, 255),
+                Color32::from_rgba_unmultiplied(255, 0, 128, expected_a1),
+            ]
+        );
+
+        // Threshold highlighting checks mean RGB intensity
+        canvas.update_display_with(&ctx, &rgba16, c_rgba16, Lut::Gray, Some((1999.0, 2001.0)));
+        assert_eq!(canvas.tile_buffers[0].pixels[0], THRESHOLD_COLOR);
+        assert_eq!(canvas.tile_buffers[0].pixels[1], THRESHOLD_COLOR);
+
+        // Stack auto-contrast across multiple Rgba16 planes
+        let rgba16_b = Plane::from_samples(
+            2,
+            1,
+            Samples::Rgba16(vec![500, 500, 500, 0, 4500, 4500, 4500, 65535]),
+        )
+        .unwrap();
+        let zero_rgba16 = Plane::blank(2, 1, imagejrs_core::PixelType::Rgba16, 0).unwrap();
+        let stack = Stack::from_planes(
+            vec![zero_rgba16, rgba16_b],
+            imagejrs_core::Axes {
+                channels: 1,
+                slices: 2,
+                frames: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(Contrast::for_stack(&stack).levels(), (0, 4500));
+
+        // show_in paints checkerboard mesh behind alpha-capable images without panicking
+        let mut full_alpha = ctx.run_ui(egui::RawInput::default(), |ui| {
+            canvas.update_display(ui.ctx(), &rgba8, c_rgba8);
+            canvas.show_in(ui, &rgba8, None, vec2(128.0, 128.0));
+        });
+        let alpha_shapes = full_alpha.shapes.len();
+        full_alpha.textures_delta.clear();
+
+        let rgb8 = Plane::blank(2, 1, imagejrs_core::PixelType::Rgb8, 100).unwrap();
+        let mut full_rgb = ctx.run_ui(egui::RawInput::default(), |ui| {
+            canvas.update_display(ui.ctx(), &rgb8, Contrast::for_plane(&rgb8));
+            canvas.show_in(ui, &rgb8, None, vec2(128.0, 128.0));
+        });
+        let rgb_shapes = full_rgb.shapes.len();
+        full_rgb.textures_delta.clear();
+        assert!(alpha_shapes > rgb_shapes);
+
+        drop(canvas);
+        ctx.tex_manager().write().take_delta().clear();
+    }
+
+    #[test]
+    fn render_composite_plane_rgb8_matches_composite_display_and_handles_empty() {
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas::default();
+        let c0 = Plane::blank(4, 3, imagejrs_core::PixelType::Gray16, 2000).unwrap();
+        let c1 = Plane::blank(4, 3, imagejrs_core::PixelType::Gray16, 1500).unwrap();
+        let contrast = Contrast::from_levels(0, 2550);
+        let channels = [(&c0, contrast, Lut::Red), (&c1, contrast, Lut::Cyan)];
+
+        canvas.update_composite_display(&ctx, &channels);
+        let flattened = render_composite_plane_rgb8(4, 3, &channels);
+        assert_eq!(flattened.pixel_type(), imagejrs_core::PixelType::Rgb8);
+        for (idx, color) in canvas.tile_buffers[0].pixels.iter().enumerate() {
+            let x = (idx % 4) as u32;
+            let y = (idx / 4) as u32;
+            assert!(matches!(
+                flattened.sample(x, y),
+                Some(Pixel::Rgb([r, g, b])) if [r, g, b] == [color.r(), color.g(), color.b()]
+            ));
+        }
+
+        let black = render_composite_plane_rgb8(4, 3, &[]);
+        assert!(matches!(black.sample(0, 0), Some(Pixel::Rgb([0, 0, 0]))));
+        ctx.tex_manager().write().take_delta().clear();
     }
 }

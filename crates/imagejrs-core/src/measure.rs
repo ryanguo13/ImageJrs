@@ -173,7 +173,9 @@ pub(crate) fn selection_samples<'a>(
 
 pub(crate) fn statistics_intensity(sample: Pixel) -> f64 {
     match sample {
-        Pixel::Rgb(_) => sample.intensity().round(),
+        Pixel::Rgb(_) | Pixel::Rgb16(_) | Pixel::Rgba8(_) | Pixel::Rgba16(_) => {
+            sample.intensity().round()
+        }
         _ => sample.intensity(),
     }
 }

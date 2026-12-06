@@ -72,6 +72,14 @@ pub(super) enum CommandPanel {
         unit: String,
     },
     Measurements,
+    MergeChannels {
+        slots: [Option<ViewportId>; 7],
+        create_composite: bool,
+        keep_sources: bool,
+    },
+    ArrangeChannels {
+        order: String,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -438,17 +446,29 @@ impl Desktop {
             return;
         }
         let target_name = target_window.map(ImageWindow::title);
-        let title = match &panel {
-            CommandPanel::Process { kind, .. } => kind.name(),
-            CommandPanel::Scale { .. } => "Set Scale",
-            CommandPanel::Measurements => "Set Measurements",
+        let merge_candidates: Vec<(ViewportId, String)> =
+            if matches!(panel, CommandPanel::MergeChannels { .. }) {
+                self.images
+                    .iter()
+                    .filter(|image| image.stack.axes.channels == 1)
+                    .map(|image| (image.id, image.title()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let (title, panel_size) = match &panel {
+            CommandPanel::Process { kind, .. } => (kind.name(), [370.0, 210.0]),
+            CommandPanel::Scale { .. } => ("Set Scale", [370.0, 210.0]),
+            CommandPanel::Measurements => ("Set Measurements", [370.0, 210.0]),
+            CommandPanel::MergeChannels { .. } => ("Merge Channels", [370.0, 310.0]),
+            CommandPanel::ArrangeChannels { .. } => ("Arrange Channels", [370.0, 160.0]),
         };
         let stack_available = target_window.is_some_and(|image| image.stack.planes().len() > 1);
         let (closed, apply, preview) = ctx.show_viewport_immediate(
             ViewportId::from_hash_of(title),
             ViewportBuilder::default()
                 .with_title(title)
-                .with_inner_size([370.0, 210.0])
+                .with_inner_size(panel_size)
                 .with_position([620.0, 145.0]),
             |ui, _| {
                 panel_background(ui);
@@ -539,6 +559,52 @@ impl Desktop {
                         ui.checkbox(&mut self.columns.min_max, "Min & max gray value");
                         ui.checkbox(&mut self.columns.length, "Length");
                     }
+                    CommandPanel::MergeChannels {
+                        slots,
+                        create_composite,
+                        keep_sources,
+                    } => {
+                        const LABELS: [&str; 7] = [
+                            "C1 (red)",
+                            "C2 (green)",
+                            "C3 (blue)",
+                            "C4 (gray)",
+                            "C5 (cyan)",
+                            "C6 (magenta)",
+                            "C7 (yellow)",
+                        ];
+                        for (index, label) in LABELS.iter().enumerate() {
+                            let selected = slots[index]
+                                .and_then(|id| {
+                                    merge_candidates
+                                        .iter()
+                                        .find(|(cid, _)| *cid == id)
+                                        .map(|(_, name)| name.as_str())
+                                })
+                                .unwrap_or("*None*");
+                            egui::ComboBox::from_label(*label)
+                                .selected_text(selected)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut slots[index], None, "*None*");
+                                    for (cid, name) in &merge_candidates {
+                                        ui.selectable_value(
+                                            &mut slots[index],
+                                            Some(*cid),
+                                            name.as_str(),
+                                        );
+                                    }
+                                });
+                        }
+                        ui.checkbox(create_composite, "Create composite");
+                        ui.checkbox(keep_sources, "Keep source images");
+                    }
+                    CommandPanel::ArrangeChannels { order } => {
+                        ui.horizontal(|ui| {
+                            ui.label("New order");
+                            ui.text_edit_singleline(order);
+                        });
+                        ui.label("1-based comma-separated indices (e.g. 2,1)");
+                    }
                 }
                 let apply = ui.button("OK").clicked();
                 if let Some(name) = &target_name {
@@ -623,8 +689,21 @@ impl Desktop {
                     }
                 }
                 CommandPanel::Measurements => {}
+                CommandPanel::MergeChannels {
+                    slots,
+                    create_composite,
+                    keep_sources,
+                } => {
+                    let _ =
+                        self.apply_merge_channels(ctx, *slots, *create_composite, *keep_sources);
+                }
+                CommandPanel::ArrangeChannels { order } => {
+                    let _ = self.apply_arrange_channels(ctx, order);
+                }
             }
-            self.active = previous;
+            if target.is_some() {
+                self.active = previous;
+            }
         }
         if !closed && !apply {
             self.command_panel = Some(panel);
@@ -758,8 +837,10 @@ impl Desktop {
             520.0
         };
         let mut recompute = false;
+        let mut capture = self.capture.take();
+        let plot_id = ViewportId::from_hash_of("plot");
         let closed = ctx.show_viewport_immediate(
-            ViewportId::from_hash_of("plot"),
+            plot_id,
             ViewportBuilder::default()
                 .with_title(plot.title)
                 .with_inner_size([window_width, 340.0]),
@@ -845,9 +926,11 @@ impl Desktop {
                         }
                     }
                 });
+                super::automation::attach_capture(&mut capture, ui, plot_id);
                 ui.input(|input| input.viewport().close_requested())
             },
         );
+        self.capture = capture;
         if !closed {
             if recompute
                 && let Some(controls) = &mut plot.histogram
