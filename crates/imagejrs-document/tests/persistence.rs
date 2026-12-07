@@ -1,11 +1,18 @@
 use std::{
     fs,
-    path::{absolute, Path},
+    path::{absolute, Path, PathBuf},
 };
 
-use imagejrs_core::{open_tiff, Plane, RectRoi, RoiMeasurement, Selection};
+use imagejrs_core::{
+    lut_table, open_image, open_tiff, read_image_sequence, read_lut, read_raw, read_text_image,
+    Axes, Calibration, IntensityMeasurement, LutId, PixelType, Plane, RawOptions, RectRoi,
+    RoiMeasurement, Samples, Selection, Stack,
+};
 use imagejrs_document::{
-    export_roi_csv, load_session, read_rois, save_session, write_rois, ImagejRoi,
+    export_results_csv, export_roi_csv, import_results_csv, load_session, overwrite_plane_tiff,
+    overwrite_stack_tiff, read_rois, save_image_sequence, save_lut, save_plane_bmp, save_plane_gif,
+    save_plane_jpeg, save_plane_tiff, save_raw, save_session, save_stack_gif, save_stack_tiff,
+    save_text_image, write_rois, DocumentError, ImagejRoi, ResultsRow,
 };
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -359,6 +366,411 @@ fn polyline_and_freeline_rois_round_trip_and_match_fiji_format() {
     let truncated_path = directory.path().join("truncated.roi");
     fs::write(&truncated_path, truncated_count).unwrap();
     assert!(read_rois(&truncated_path).is_err());
+}
+
+#[test]
+fn save_stack_tiff_writes_atomically_protects_sources_and_round_trips_hyperstack() {
+    let directory = tempdir().unwrap();
+    let source = directory.path().join("source.tif");
+    write_fixture(&source);
+
+    let planes: Vec<Plane> = (0..6u16)
+        .map(|idx| {
+            let base = idx * 100;
+            Plane::from_samples(
+                2,
+                2,
+                Samples::Gray16(vec![base, base + 1, base + 2, base + 3]),
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut stack = Stack::from_planes(
+        planes,
+        Axes {
+            channels: 2,
+            slices: 3,
+            frames: 1,
+        },
+    )
+    .unwrap();
+    stack.spacing = Some(1.5);
+    stack.unit = Some("mm".into());
+    stack.calibration = Some(Calibration {
+        pixels_per_unit_x: (2, 1),
+        pixels_per_unit_y: (2, 1),
+        unit: "mm".into(),
+    });
+
+    let blocked = save_stack_tiff(&source, &stack, std::slice::from_ref(&source)).unwrap_err();
+    assert!(matches!(blocked, DocumentError::SourceDestination(_)));
+    assert_eq!(fs::read(&source).unwrap(), FIXTURE);
+
+    let destination = directory.path().join("hyperstack.tif");
+    save_stack_tiff(&destination, &stack, &[source]).unwrap();
+    let reopened = open_image(&destination).unwrap();
+    assert_eq!(reopened.axes, stack.axes);
+    assert_eq!(reopened.spacing, Some(1.5));
+    assert_eq!(reopened.unit.as_deref(), Some("mm"));
+    assert_eq!(reopened.calibration, stack.calibration);
+    assert_eq!(reopened.planes(), stack.planes());
+}
+
+#[test]
+fn overwrite_plane_and_stack_tiff_replace_existing_while_save_as_protects_sources() {
+    let directory = tempdir().unwrap();
+    let plane_path = directory.path().join("inplace.tif");
+    write_fixture(&plane_path);
+
+    let replacement =
+        Plane::from_samples(3, 2, Samples::Gray16(vec![10, 20, 30, 40, 50, 60])).unwrap();
+    let cal = Calibration {
+        pixels_per_unit_x: (4, 1),
+        pixels_per_unit_y: (4, 1),
+        unit: "um".into(),
+    };
+
+    // Save As refuses self-overwrite on the originating file.
+    let blocked =
+        save_plane_tiff(&plane_path, Some(&plane_path), &replacement, Some(&cal)).unwrap_err();
+    assert!(matches!(blocked, DocumentError::SourceDestination(_)));
+    assert_eq!(fs::read(&plane_path).unwrap(), FIXTURE);
+
+    // File > Save overwrite replaces atomically.
+    overwrite_plane_tiff(&plane_path, &replacement, Some(&cal)).unwrap();
+    let reopened = open_image(&plane_path).unwrap();
+    assert_eq!(reopened.planes(), std::slice::from_ref(&replacement));
+    assert_eq!(reopened.calibration, Some(cal));
+
+    // Directory target fails cleanly without modifying the directory.
+    let dir_err = overwrite_plane_tiff(directory.path(), &replacement, None).unwrap_err();
+    assert!(matches!(dir_err, DocumentError::InvalidPath { .. }));
+
+    // Stack overwrite creates and replaces an existing multi-plane TIFF stack.
+    let stack_path = directory.path().join("stack_inplace.tif");
+    let stack1 = Stack::from_planes(
+        vec![
+            Plane::blank(2, 2, PixelType::Gray8, 11).unwrap(),
+            Plane::blank(2, 2, PixelType::Gray8, 22).unwrap(),
+        ],
+        Axes {
+            channels: 1,
+            slices: 2,
+            frames: 1,
+        },
+    )
+    .unwrap();
+    overwrite_stack_tiff(&stack_path, &stack1).unwrap();
+    assert_eq!(open_image(&stack_path).unwrap().planes(), stack1.planes());
+
+    let stack2 = Stack::from_planes(
+        vec![
+            Plane::blank(2, 2, PixelType::Gray8, 77).unwrap(),
+            Plane::blank(2, 2, PixelType::Gray8, 88).unwrap(),
+            Plane::blank(2, 2, PixelType::Gray8, 99).unwrap(),
+        ],
+        Axes {
+            channels: 1,
+            slices: 3,
+            frames: 1,
+        },
+    )
+    .unwrap();
+    overwrite_stack_tiff(&stack_path, &stack2).unwrap();
+    assert_eq!(open_image(&stack_path).unwrap().planes(), stack2.planes());
+}
+
+#[test]
+fn save_jpeg_bmp_gif_and_stack_gif_protect_sources_and_round_trip() {
+    let directory = tempdir().unwrap();
+    let source = directory.path().join("source.tif");
+    write_fixture(&source);
+
+    // JPEG (including Gray32 with NaN) + source protection
+    let gray32_nan = Plane::from_samples(
+        4,
+        2,
+        Samples::Gray32(vec![0.0, 1.0, f32::NAN, 0.5, 0.25, 0.75, 1.0, 0.0]),
+    )
+    .unwrap();
+    let blocked_jpg = save_plane_jpeg(&source, Some(&source), &gray32_nan, 90).unwrap_err();
+    assert!(matches!(blocked_jpg, DocumentError::SourceDestination(_)));
+    let jpg_path = directory.path().join("out.jpg");
+    save_plane_jpeg(&jpg_path, Some(&source), &gray32_nan, 90).unwrap();
+    let dec_jpg = open_image(&jpg_path).unwrap();
+    assert_eq!(
+        (
+            dec_jpg.plane(0, 0, 0).unwrap().width(),
+            dec_jpg.plane(0, 0, 0).unwrap().height()
+        ),
+        (4, 2)
+    );
+
+    // BMP preserving translucent RGBA8 alpha + source protection
+    let rgba =
+        Plane::from_samples(2, 1, Samples::Rgba8(vec![10, 20, 30, 64, 40, 50, 60, 192])).unwrap();
+    let blocked_bmp = save_plane_bmp(&source, Some(&source), &rgba).unwrap_err();
+    assert!(matches!(blocked_bmp, DocumentError::SourceDestination(_)));
+    let bmp_path = directory.path().join("out.bmp");
+    save_plane_bmp(&bmp_path, Some(&source), &rgba).unwrap();
+    assert_eq!(
+        open_image(&bmp_path).unwrap().plane(0, 0, 0).unwrap(),
+        &rgba
+    );
+
+    // Single-frame GIF + source protection
+    let blocked_gif = save_plane_gif(&source, Some(&source), &rgba).unwrap_err();
+    assert!(matches!(blocked_gif, DocumentError::SourceDestination(_)));
+    let gif_path = directory.path().join("single.gif");
+    save_plane_gif(&gif_path, Some(&source), &rgba).unwrap();
+    let dec_gif = open_image(&gif_path).unwrap();
+    assert_eq!(dec_gif.planes().len(), 1);
+    assert_eq!(
+        (
+            dec_gif.plane(0, 0, 0).unwrap().width(),
+            dec_gif.plane(0, 0, 0).unwrap().height()
+        ),
+        (2, 1)
+    );
+
+    // Animated stack GIF + fps==0 guard + protected_sources check
+    let stack = Stack::from_planes(
+        vec![
+            Plane::blank(4, 4, PixelType::Rgb8, 30).unwrap(),
+            Plane::blank(4, 4, PixelType::Rgb8, 200).unwrap(),
+        ],
+        Axes {
+            channels: 1,
+            slices: 1,
+            frames: 2,
+        },
+    )
+    .unwrap();
+    let blocked_stack_gif =
+        save_stack_gif(&source, &stack, 0, std::slice::from_ref(&source)).unwrap_err();
+    assert!(matches!(
+        blocked_stack_gif,
+        DocumentError::SourceDestination(_)
+    ));
+    let anim_gif_path = directory.path().join("anim.gif");
+    save_stack_gif(&anim_gif_path, &stack, 0, std::slice::from_ref(&source)).unwrap();
+    assert_eq!(open_image(&anim_gif_path).unwrap().planes().len(), 2);
+    assert_eq!(fs::read(&source).unwrap(), FIXTURE);
+}
+
+#[test]
+fn save_text_image_raw_lut_and_image_sequence_round_trip() {
+    let directory = tempdir().unwrap();
+    let source = directory.path().join("source.tif");
+    write_fixture(&source);
+
+    // Text image
+    let f32_plane = Plane::from_samples(2, 2, Samples::Gray32(vec![1.5, 2.25, 3.0, 4.75])).unwrap();
+    let txt_path = directory.path().join("plane.txt");
+    save_text_image(&txt_path, Some(&source), &f32_plane).unwrap();
+    let parsed_txt = read_text_image(&fs::read_to_string(&txt_path).unwrap()).unwrap();
+    assert_eq!(parsed_txt, f32_plane);
+
+    // Raw stack
+    let stack = Stack::from_planes(
+        vec![
+            Plane::from_samples(2, 2, Samples::Gray16(vec![100, 200, 300, 400])).unwrap(),
+            Plane::from_samples(2, 2, Samples::Gray16(vec![500, 600, 700, 800])).unwrap(),
+        ],
+        Axes {
+            channels: 1,
+            slices: 2,
+            frames: 1,
+        },
+    )
+    .unwrap();
+    let blocked_raw = save_raw(&source, &stack, std::slice::from_ref(&source)).unwrap_err();
+    assert!(matches!(blocked_raw, DocumentError::SourceDestination(_)));
+    let raw_path = directory.path().join("stack.raw");
+    save_raw(&raw_path, &stack, &[source]).unwrap();
+    let decoded_raw = read_raw(
+        &fs::read(&raw_path).unwrap(),
+        &RawOptions {
+            pixel_type: PixelType::Gray16,
+            width: 2,
+            height: 2,
+            offset: 0,
+            count: 2,
+            gap: 0,
+            little_endian: false,
+            signed_16: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(decoded_raw.planes(), stack.planes());
+
+    // LUT
+    let table = lut_table(LutId::Viridis);
+    let lut_path = directory.path().join("viridis.lut");
+    save_lut(&lut_path, &table).unwrap();
+    assert_eq!(read_lut(&fs::read(&lut_path).unwrap()).unwrap(), table);
+
+    // Image sequence (multi-plane + single-plane + guards)
+    let seq_dir = directory.path().join("seq");
+    let seq_paths = save_image_sequence(&seq_dir, "frame_", "png", &stack).unwrap();
+    assert_eq!(
+        seq_paths,
+        vec![
+            seq_dir.join("frame_0000.png"),
+            seq_dir.join("frame_0001.png")
+        ]
+    );
+    let seq_reopened = read_image_sequence(&seq_paths).unwrap();
+    assert_eq!(seq_reopened.planes(), stack.planes());
+
+    let single_stack = Stack::from_plane(Plane::blank(2, 2, PixelType::Gray8, 42).unwrap());
+    let single_seq = save_image_sequence(&seq_dir, "", "tif", &single_stack).unwrap();
+    assert_eq!(single_seq, vec![seq_dir.join("0000.tif")]);
+    assert_eq!(
+        open_image(&single_seq[0]).unwrap().planes(),
+        single_stack.planes()
+    );
+
+    assert!(save_image_sequence(&seq_dir, "../bad", "png", &single_stack).is_err());
+    assert!(save_image_sequence(&seq_dir, "ok_", "webp", &single_stack).is_err());
+}
+
+#[test]
+fn results_csv_keeps_20_columns_when_extended_none_and_round_trips_extended_fields() {
+    let directory = tempdir().unwrap();
+
+    // 1. Legacy 20-column exact parity when all extended fields are None
+    let base_row = ResultsRow {
+        source: PathBuf::new(),
+        title: "cell.tif".into(),
+        measurement: IntensityMeasurement {
+            roi: RectRoi {
+                x0: 1,
+                y0: 2,
+                x1: 5,
+                y1: 7,
+            },
+            count: 20,
+            sum: 500.0,
+            mean: 25.0,
+            min: 10.0,
+            max: 40.0,
+            std_dev: 5.5,
+        },
+        channel: 1,
+        slice: 2,
+        frame: 3,
+        area: 20.0,
+        area_unit: "pixel^2".into(),
+        length: Some(3.5),
+        perimeter: Some(18.0),
+        circularity: Some(0.775),
+        ..Default::default()
+    };
+    let legacy_csv = directory.path().join("legacy.csv");
+    export_results_csv(&legacy_csv, std::slice::from_ref(&base_row)).unwrap();
+    let legacy_text = fs::read_to_string(&legacy_csv).unwrap();
+    assert_eq!(
+        legacy_text,
+        concat!(
+            "Row,Area,Mean,Min,Max,Image,X,Y,Width,Height,Sum,Channel,Slice,Frame,Count,Area Unit,StdDev,Length,Perimeter,Circularity\r\n",
+            "1,20,25,10,40,cell.tif,1,2,4,5,500,1,2,3,20,pixel^2,5.5,3.5,18,0.775\r\n"
+        )
+    );
+    let imported_legacy = import_results_csv(&legacy_csv).unwrap();
+    assert_eq!(imported_legacy.len(), 1);
+    assert_eq!(imported_legacy[0].title, "cell.tif");
+    assert_eq!(imported_legacy[0].measurement.roi, base_row.measurement.roi);
+    assert_eq!(imported_legacy[0].measurement.count, 20);
+    assert_eq!(imported_legacy[0].measurement.std_dev, 5.5);
+    assert_eq!(imported_legacy[0].length, Some(3.5));
+    assert_eq!(imported_legacy[0].perimeter, Some(18.0));
+    assert_eq!(imported_legacy[0].circularity, Some(0.775));
+    assert_eq!(imported_legacy[0].mode, None);
+    assert_eq!(imported_legacy[0].label, None);
+
+    // 2. Extended fields round-trip cleanly (including mixed Some/None across rows)
+    let full_row = ResultsRow {
+        mode: Some(24.0),
+        median: Some(25.0),
+        centroid_x: Some(3.0),
+        centroid_y: Some(4.5),
+        xm: Some(3.1),
+        ym: Some(4.4),
+        bx: Some(1.0),
+        by: Some(2.0),
+        major: Some(5.2),
+        minor: Some(3.8),
+        angle: Some(45.0),
+        aspect_ratio: Some(1.368),
+        roundness: Some(0.73),
+        solidity: Some(0.95),
+        feret: Some(6.4),
+        min_feret: Some(4.0),
+        feret_angle: Some(38.66),
+        int_den: Some(500.0),
+        raw_int_den: Some(500.0),
+        skewness: Some(0.12),
+        kurtosis: Some(-0.45),
+        area_fraction: Some(100.0),
+        label: Some("ROI-1, alpha".into()),
+        ..base_row.clone()
+    };
+    let ext_csv = directory.path().join("extended.csv");
+    export_results_csv(&ext_csv, &[full_row.clone(), base_row]).unwrap();
+    let imported_ext = import_results_csv(&ext_csv).unwrap();
+    assert_eq!(imported_ext.len(), 2);
+    assert_eq!(imported_ext[0].mode, full_row.mode);
+    assert_eq!(imported_ext[0].median, full_row.median);
+    assert_eq!(imported_ext[0].centroid_x, full_row.centroid_x);
+    assert_eq!(imported_ext[0].centroid_y, full_row.centroid_y);
+    assert_eq!(imported_ext[0].xm, full_row.xm);
+    assert_eq!(imported_ext[0].ym, full_row.ym);
+    assert_eq!(imported_ext[0].bx, full_row.bx);
+    assert_eq!(imported_ext[0].by, full_row.by);
+    assert_eq!(imported_ext[0].major, full_row.major);
+    assert_eq!(imported_ext[0].minor, full_row.minor);
+    assert_eq!(imported_ext[0].angle, full_row.angle);
+    assert_eq!(imported_ext[0].aspect_ratio, full_row.aspect_ratio);
+    assert_eq!(imported_ext[0].roundness, full_row.roundness);
+    assert_eq!(imported_ext[0].solidity, full_row.solidity);
+    assert_eq!(imported_ext[0].feret, full_row.feret);
+    assert_eq!(imported_ext[0].min_feret, full_row.min_feret);
+    assert_eq!(imported_ext[0].feret_angle, full_row.feret_angle);
+    assert_eq!(imported_ext[0].int_den, full_row.int_den);
+    assert_eq!(imported_ext[0].raw_int_den, full_row.raw_int_den);
+    assert_eq!(imported_ext[0].skewness, full_row.skewness);
+    assert_eq!(imported_ext[0].kurtosis, full_row.kurtosis);
+    assert_eq!(imported_ext[0].area_fraction, full_row.area_fraction);
+    assert_eq!(imported_ext[0].label.as_deref(), Some("ROI-1, alpha"));
+    assert_eq!(imported_ext[1].mode, None);
+    assert_eq!(imported_ext[1].label, None);
+
+    // 3. BOM + alias headers + error rejections
+    let bom_csv = directory.path().join("bom.csv");
+    fs::write(
+        &bom_csv,
+        "\u{FEFF}Area,Mean,AspectRatio,Roundness,Skewness,Kurtosis,AreaFraction,Label\r\n12.5,33.0,1.5,0.66,0.1,-0.2,50.0,sample\r\n",
+    )
+    .unwrap();
+    let imported_bom = import_results_csv(&bom_csv).unwrap();
+    assert_eq!(imported_bom.len(), 1);
+    assert_eq!(imported_bom[0].area, 12.5);
+    assert_eq!(imported_bom[0].measurement.mean, 33.0);
+    assert_eq!(imported_bom[0].aspect_ratio, Some(1.5));
+    assert_eq!(imported_bom[0].roundness, Some(0.66));
+    assert_eq!(imported_bom[0].skewness, Some(0.1));
+    assert_eq!(imported_bom[0].kurtosis, Some(-0.2));
+    assert_eq!(imported_bom[0].area_fraction, Some(50.0));
+    assert_eq!(imported_bom[0].label.as_deref(), Some("sample"));
+
+    let bad_csv = directory.path().join("bad.csv");
+    fs::write(&bad_csv, "Area,Mean\r\nnot_a_number,1.0\r\n").unwrap();
+    assert!(import_results_csv(&bad_csv).is_err());
+
+    let overflow_csv = directory.path().join("overflow.csv");
+    fs::write(&overflow_csv, "X,Width\r\n4294967295,1\r\n").unwrap();
+    assert!(import_results_csv(&overflow_csv).is_err());
 }
 
 fn decode_hex(hex: &str) -> Vec<u8> {

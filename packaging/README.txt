@@ -19,6 +19,6 @@ ImageJRS internal Beta candidate
    Windows: .\imagejrs-extension-host.exe run .\calibration-slide-16bit.tif 1 1 4 3 .\normalized-mean.json
    Linux/macOS: ./imagejrs-extension-host run ./calibration-slide-16bit.tif 1 1 4 3 ./normalized-mean.json
 
-Inspect BUILD-PROVENANCE.json and SOURCE-SHA256SUMS.txt to identify the exact source tree. They do not claim a clean commit. DEPENDENCY-LICENSES.csv records Cargo package license metadata, and licenses/ contains available upstream license/notice text. Workspace application crate entries currently marked UNDECLARED do not grant redistribution rights; do not share outside the authorized internal trial scope until the project owner resolves the application license.
+Inspect BUILD-PROVENANCE.json and SOURCE-SHA256SUMS.txt to identify the exact source tree. They do not claim a clean commit. ImageJRS workspace crates are licensed under Apache-2.0 (see LICENSE); DEPENDENCY-LICENSES.csv records Cargo package license metadata, and licenses/ contains available upstream license/notice text.
 
 This is an internal, unsigned portable candidate, not an installer or public release. See TIFF-SUPPORT.md for the exact input boundary. The included synthetic TIFF fixture is dedicated under CC0 1.0; no third-party ImageJ sample is included.

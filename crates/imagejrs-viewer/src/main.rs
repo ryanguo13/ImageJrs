@@ -22,9 +22,9 @@ fn main() -> eframe::Result {
             "ImageJRS",
             eframe::NativeOptions {
                 viewport: egui::ViewportBuilder::default()
-                    .with_inner_size([530.0, 91.0])
-                    .with_min_inner_size([420.0, 91.0])
-                    .with_max_inner_size([1100.0, 430.0])
+                    .with_inner_size([630.0, 91.0])
+                    .with_min_inner_size([560.0, 91.0])
+                    .with_max_inner_size([1100.0, 560.0])
                     .with_position([24.0, 24.0]),
                 glow_options: eframe::egui_glow::GlowConfiguration {
                     vsync: false,

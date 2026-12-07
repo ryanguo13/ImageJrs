@@ -1,13 +1,21 @@
 use crate::canvas::{Contrast, Lut};
 use eframe::egui::{self, Context, ViewportId};
-use imagejrs_core::{PixelType, Plane, Point, RectRoi, Selection, Stack};
+use imagejrs_core::{
+    AutoThresholdMethod, Interpolation, LutId, Operation, ParticleOptions, ParticleOutput,
+    PixelType, Plane, Point, ProjectionMethod, RectRoi, SampleKind, Selection, Stack, WandMode,
+    wand_trace,
+};
 use imagejrs_document::{
-    export_results_csv, read_rois, save_plane_png, save_plane_tiff, write_rois,
+    export_results_csv, read_rois, save_plane_bmp, save_plane_gif, save_plane_jpeg, save_plane_png,
+    save_plane_tiff, save_stack_tiff, write_rois,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
-use super::{Action, ColorMode, Desktop, ImageWindow, Opened, update_texture};
+use super::dialogs::ExtendedDialogApply;
+use super::menus::Action;
+use super::state::{ActiveTool, LutChoice};
+use super::{ColorMode, Desktop, ImageWindow, Opened, update_texture};
 
 /// Outcome returned by executing a single desktop automation command.
 pub(crate) enum AutomationOutcome {
@@ -187,13 +195,13 @@ impl Desktop {
             }
             "fit" => {
                 self.require_active_image()?;
-                self.perform(ctx, Action::Fit);
+                self.perform(ctx, Action::ZoomFit);
                 let scale = self.require_active_image()?.canvas.scale();
                 Ok(AutomationOutcome::Immediate(format!("scale={scale:.4}")))
             }
             "contrast_open" => {
                 self.require_active_image()?;
-                self.perform(ctx, Action::Contrast);
+                self.perform(ctx, Action::BrightnessContrast);
                 Ok(AutomationOutcome::Immediate("contrast_open".into()))
             }
             "contrast_set" => {
@@ -241,10 +249,23 @@ impl Desktop {
                 )))
             }
             "lut" => {
-                let lut = parse_lut(rest)?;
+                let (lut_id, display_name) = if let Ok(legacy) = parse_lut(rest) {
+                    let id = match LutChoice::from_canvas_lut(legacy) {
+                        LutChoice::Builtin(id) => id,
+                        LutChoice::Custom { .. } => LutId::Grays,
+                    };
+                    (id, format!("{legacy:?}"))
+                } else if let Some(&id) = LutId::ALL
+                    .iter()
+                    .find(|id| id.label().eq_ignore_ascii_case(rest.trim()))
+                {
+                    (id, id.label().to_owned())
+                } else {
+                    return Err(format!("Unknown LUT '{}'", rest.trim()));
+                };
                 self.require_active_image()?;
-                self.perform(ctx, Action::SetLut(lut));
-                Ok(AutomationOutcome::Immediate(format!("lut={lut:?}")))
+                self.perform(ctx, Action::SetLut(lut_id));
+                Ok(AutomationOutcome::Immediate(format!("lut={display_name}")))
             }
             "composite" => {
                 let image = self.require_active_image()?;
@@ -488,7 +509,7 @@ impl Desktop {
                 Ok(AutomationOutcome::Immediate(format!("point={x},{y}")))
             }
             "deselect" => {
-                self.perform(ctx, Action::Deselect);
+                self.perform(ctx, Action::SelectNone);
                 if let Some(image) = self.active_image() {
                     ctx.request_repaint_of(image.id);
                 }
@@ -536,7 +557,7 @@ impl Desktop {
             }
             "roi_add" => {
                 let before = self.roi_entries.len();
-                self.perform(ctx, Action::AddRoi);
+                self.perform(ctx, Action::AddToManager);
                 if self.roi_entries.len() == before {
                     return Err("roi_add requires an active image with a selection".into());
                 }
@@ -597,7 +618,7 @@ impl Desktop {
                 let action = if verb == "histogram" {
                     Action::Histogram
                 } else {
-                    Action::Profile
+                    Action::PlotProfile
                 };
                 self.perform(ctx, action);
                 if self.error {
@@ -623,15 +644,270 @@ impl Desktop {
                 Ok(AutomationOutcome::Immediate(plot.summary()))
             }
             "project" => {
-                let image = self.require_active_image()?;
-                if image.stack.axes.slices <= 1 {
+                let slices = self.require_active_image()?.stack.axes.slices;
+                if slices <= 1 {
                     return Err("project requires a stack with slices > 1".into());
                 }
-                self.perform(ctx, Action::Project);
-                let title = self.require_active_image()?.title();
+                let title = self.apply_z_project(ctx, ProjectionMethod::Max, 1, slices)?;
                 Ok(AutomationOutcome::Immediate(title))
             }
-            "save_tiff" | "save_png" => {
+            "z_project" => {
+                let parts = split_quoted_args(rest)?;
+                if parts.is_empty() || parts.len() > 3 {
+                    return Err(
+                        "Usage: z_project <max|min|average|sum|stddev|median> [start_slice] [stop_slice]"
+                            .into(),
+                    );
+                }
+                let method = parse_projection_method(&parts[0])?;
+                let slices = self.require_active_image()?.stack.axes.slices;
+                let start = if parts.len() >= 2 {
+                    parse_one_based(&parts[1], "start_slice")?
+                } else {
+                    1
+                };
+                let stop = if parts.len() == 3 {
+                    parse_one_based(&parts[2], "stop_slice")?
+                } else {
+                    slices
+                };
+                let title = self.apply_z_project(ctx, method, start, stop)?;
+                Ok(AutomationOutcome::Immediate(title))
+            }
+            "duplicate" => {
+                let parts = split_quoted_args(rest)?;
+                let (default_title, is_stack, slices) = {
+                    let image = self.require_active_image()?;
+                    (
+                        format!("{}-1", image.title()),
+                        image.stack.planes().len() > 1,
+                        image.stack.axes.slices,
+                    )
+                };
+                let mut title = default_title;
+                let mut duplicate_stack = is_stack;
+                let mut range = format!("1-{slices}");
+                for arg in parts {
+                    if arg.eq_ignore_ascii_case("stack") {
+                        duplicate_stack = true;
+                    } else if arg.eq_ignore_ascii_case("plane") {
+                        duplicate_stack = false;
+                    } else if let Some(val) = arg.strip_prefix("title=") {
+                        title = val.to_owned();
+                    } else if let Some(val) = arg.strip_prefix("slices=") {
+                        range = val.to_owned();
+                        duplicate_stack = true;
+                    } else {
+                        return Err(format!("Unknown duplicate option '{arg}'"));
+                    }
+                }
+                let out_title = self.apply_duplicate(ctx, &title, duplicate_stack, &range)?;
+                Ok(AutomationOutcome::Immediate(out_title))
+            }
+            "undo" => {
+                let image = self.require_active_image()?;
+                if image.undo_stack.is_empty() {
+                    return Err("Nothing to undo".into());
+                }
+                self.perform(ctx, Action::Undo);
+                let image = self.require_active_image()?;
+                Ok(AutomationOutcome::Immediate(format!(
+                    "undo;undo_steps={};redo_steps={}",
+                    image.undo_stack.len(),
+                    image.redo_stack.len()
+                )))
+            }
+            "redo" => {
+                let image = self.require_active_image()?;
+                if image.redo_stack.is_empty() {
+                    return Err("Nothing to redo".into());
+                }
+                self.perform(ctx, Action::Redo);
+                let image = self.require_active_image()?;
+                Ok(AutomationOutcome::Immediate(format!(
+                    "redo;undo_steps={};redo_steps={}",
+                    image.undo_stack.len(),
+                    image.redo_stack.len()
+                )))
+            }
+            "invert" => {
+                self.require_active_image()?;
+                self.error = false;
+                self.perform(ctx, Action::Invert);
+                if self.error {
+                    return Err(self.status.clone());
+                }
+                Ok(AutomationOutcome::Immediate("invert".into()))
+            }
+            "fill" | "clear" | "clear_outside" => {
+                let default_val = if verb == "fill" { 255.0 } else { 0.0 };
+                let value = if rest.trim().is_empty() {
+                    default_val
+                } else {
+                    rest.trim()
+                        .parse::<f64>()
+                        .map_err(|_| format!("Invalid {verb} value '{rest}'"))?
+                };
+                if verb == "clear_outside" && self.require_active_image()?.selection().is_none() {
+                    return Err("clear_outside requires an active selection".into());
+                }
+                let op = match verb {
+                    "fill" => Operation::Fill(value),
+                    "clear" => Operation::Clear(value),
+                    _ => Operation::ClearOutside(value),
+                };
+                self.apply_operation(ctx, op, false, false, false, false)?;
+                Ok(AutomationOutcome::Immediate(format!("{verb}={value}")))
+            }
+            "auto_threshold" => {
+                let parts = split_quoted_args(rest)?;
+                let mut method = AutoThresholdMethod::Default;
+                let mut apply = false;
+                let mut stack = false;
+                for arg in parts {
+                    match arg.to_ascii_lowercase().as_str() {
+                        "default" => method = AutoThresholdMethod::Default,
+                        "otsu" => method = AutoThresholdMethod::Otsu,
+                        "triangle" => method = AutoThresholdMethod::Triangle,
+                        "apply" => apply = true,
+                        "preview" => apply = false,
+                        "stack" => stack = true,
+                        other => return Err(format!("Unknown auto_threshold option '{other}'")),
+                    }
+                }
+                let (low, high) = self.compute_auto_threshold(ctx, method)?;
+                if apply {
+                    self.apply_operation(
+                        ctx,
+                        Operation::Mask { low, high },
+                        stack,
+                        true,
+                        false,
+                        false,
+                    )?;
+                    Ok(AutomationOutcome::Immediate(format!(
+                        "low={low};high={high};applied=true"
+                    )))
+                } else {
+                    Ok(AutomationOutcome::Immediate(format!(
+                        "low={low};high={high};applied=false"
+                    )))
+                }
+            }
+            "math_op" => {
+                let parts = split_quoted_args(rest)?;
+                if parts.len() < 2 || parts.len() > 3 {
+                    return Err("Usage: math_op <add|sub|mul|div> <value> [stack]".into());
+                }
+                let value: f64 = parts[1]
+                    .parse()
+                    .map_err(|_| format!("Invalid math_op value '{}'", parts[1]))?;
+                let stack = match parts.get(2).map(|s| s.to_ascii_lowercase()).as_deref() {
+                    None => false,
+                    Some("stack") => true,
+                    Some(other) => return Err(format!("Unknown math_op flag '{other}'")),
+                };
+                let op = match parts[0].to_ascii_lowercase().as_str() {
+                    "add" => Operation::Add(value),
+                    "sub" | "subtract" => Operation::Add(-value),
+                    "mul" | "multiply" => Operation::Multiply(value),
+                    "div" | "divide" => Operation::Divide(value),
+                    other => return Err(format!("Unknown math_op '{other}'")),
+                };
+                self.apply_operation(ctx, op, stack, false, false, false)?;
+                Ok(AutomationOutcome::Immediate(format!(
+                    "{}={value}",
+                    parts[0]
+                )))
+            }
+            "binary_op" => {
+                let parts = split_quoted_args(rest)?;
+                if parts.is_empty() || parts.len() > 2 {
+                    return Err(
+                        "Usage: binary_op <erode|dilate|open|close|fill_holes|outline> [stack]"
+                            .into(),
+                    );
+                }
+                let stack = match parts.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+                    None => false,
+                    Some("stack") => true,
+                    Some(other) => return Err(format!("Unknown binary_op flag '{other}'")),
+                };
+                let op = match parts[0].to_ascii_lowercase().as_str() {
+                    "erode" => Operation::Erode,
+                    "dilate" => Operation::Dilate,
+                    "open" => Operation::Open,
+                    "close" => Operation::Close,
+                    "fill_holes" | "fillholes" => Operation::FillHoles,
+                    "outline" => Operation::Outline,
+                    other => return Err(format!("Unknown binary_op '{other}'")),
+                };
+                self.apply_operation(ctx, op, stack, false, false, false)?;
+                Ok(AutomationOutcome::Immediate(format!("binary={}", parts[0])))
+            }
+            "analyze_particles" => {
+                let parts = split_quoted_args(rest)?;
+                let mut options = ParticleOptions::default();
+                let mut output = ParticleOutput::None;
+                let mut add_to_manager = false;
+                let mut stack = false;
+                for arg in parts {
+                    if arg.eq_ignore_ascii_case("exclude_edges") {
+                        options.exclude_edges = true;
+                    } else if arg.eq_ignore_ascii_case("include_holes") {
+                        options.include_holes = true;
+                    } else if arg.eq_ignore_ascii_case("add_to_manager") {
+                        add_to_manager = true;
+                    } else if arg.eq_ignore_ascii_case("stack") {
+                        stack = true;
+                    } else if let Some((k, v)) = arg.split_once('=') {
+                        match k.to_ascii_lowercase().as_str() {
+                            "min_area" => {
+                                options.min_area =
+                                    v.parse().map_err(|_| format!("Invalid min_area '{v}'"))?;
+                            }
+                            "max_area" => {
+                                options.max_area =
+                                    v.parse().map_err(|_| format!("Invalid max_area '{v}'"))?;
+                            }
+                            "min_circ" | "min_circularity" => {
+                                options.min_circularity =
+                                    v.parse().map_err(|_| format!("Invalid min_circ '{v}'"))?;
+                            }
+                            "max_circ" | "max_circularity" => {
+                                options.max_circularity =
+                                    v.parse().map_err(|_| format!("Invalid max_circ '{v}'"))?;
+                            }
+                            "show" => {
+                                output = match v.to_ascii_lowercase().as_str() {
+                                    "nothing" | "none" => ParticleOutput::None,
+                                    "masks" => ParticleOutput::Masks,
+                                    "outlines" => ParticleOutput::Outlines,
+                                    _ => return Err(format!("Unknown show mode '{v}'")),
+                                };
+                            }
+                            other => {
+                                return Err(format!("Unknown analyze_particles key '{other}'"));
+                            }
+                        }
+                    } else {
+                        return Err(format!("Unknown analyze_particles option '{arg}'"));
+                    }
+                }
+                let found =
+                    self.run_analyze_particles(ctx, options, output, add_to_manager, stack)?;
+                let active_title = self
+                    .images
+                    .iter()
+                    .find(|image| Some(image.id) == self.active)
+                    .map_or_else(String::new, ImageWindow::title);
+                Ok(AutomationOutcome::Immediate(format!(
+                    "particles={found};results={};rois={};active={active_title}",
+                    self.results.len(),
+                    self.roi_entries.len()
+                )))
+            }
+            "save_tiff" | "save_tiff_stack" | "save_png" => {
                 if rest.is_empty() {
                     return Err(format!("{verb} requires a path"));
                 }
@@ -647,6 +923,11 @@ impl Desktop {
                         image.stack.calibration.as_ref(),
                     )
                     .map_err(|error| error.to_string())?;
+                } else if verb == "save_tiff_stack" {
+                    let protected = source.map(|p| vec![p.to_path_buf()]).unwrap_or_default();
+                    save_stack_tiff(path, &image.stack, &protected)
+                        .map_err(|error| error.to_string())?;
+                    image.dirty = false;
                 } else {
                     save_plane_png(path, source, image.plane())
                         .map_err(|error| error.to_string())?;
@@ -705,6 +986,195 @@ impl Desktop {
                 let save_path = (!save_path.is_empty()).then(|| PathBuf::from(save_path));
                 Ok(AutomationOutcome::WaitForCapture { rx, save_path })
             }
+            "tool" => {
+                let tool = parse_active_tool(rest)?;
+                self.active_tool = tool;
+                self.report(Ok(format!("Tool: {}", tool.label())));
+                Ok(AutomationOutcome::Immediate(format!(
+                    "tool={}",
+                    tool.label()
+                )))
+            }
+            "wand" => {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() < 2 || parts.len() > 4 {
+                    return Err("Usage: wand <x> <y> [tolerance] [four|eight|legacy]".into());
+                }
+                let x: u32 = parts[0]
+                    .parse()
+                    .map_err(|_| format!("Invalid x '{}'", parts[0]))?;
+                let y: u32 = parts[1]
+                    .parse()
+                    .map_err(|_| format!("Invalid y '{}'", parts[1]))?;
+                let tol: f64 = parts
+                    .get(2)
+                    .map(|s| s.parse::<f64>())
+                    .transpose()
+                    .map_err(|_| "Invalid wand tolerance".to_owned())?
+                    .unwrap_or(self.options.wand_tolerance);
+                let mode = match parts.get(3).map(|s| s.to_ascii_lowercase()).as_deref() {
+                    Some("eight") => WandMode::EightConnected,
+                    Some("legacy") => WandMode::Legacy,
+                    Some("four") | None => WandMode::FourConnected,
+                    Some(other) => return Err(format!("Unknown wand mode '{other}'")),
+                };
+                let sel = {
+                    let image = self.require_active_image()?;
+                    wand_trace(image.plane(), [x, y], tol, mode)
+                        .ok_or_else(|| "Wand trace produced no region".to_owned())?
+                };
+                self.set_active_selection(ctx, sel)?;
+                Ok(AutomationOutcome::Immediate(format!("wand={x},{y}")))
+            }
+            "select_angle" => {
+                let pts = parse_points(rest, 3, "select_angle")?;
+                if pts.len() != 3 {
+                    return Err("select_angle requires exactly 3 points".into());
+                }
+                self.set_active_selection(ctx, Selection::Angle([pts[0], pts[1], pts[2]]))?;
+                Ok(AutomationOutcome::Immediate("angle=3".into()))
+            }
+            "select_multipoint" => {
+                let pts = parse_points(rest, 1, "select_multipoint")?;
+                let count = pts.len();
+                self.set_active_selection(ctx, Selection::MultiPoint(pts))?;
+                Ok(AutomationOutcome::Immediate(format!("multipoint={count}")))
+            }
+            "sample" => {
+                let sample = parse_sample_kind(rest)?;
+                self.error = false;
+                self.perform(ctx, Action::OpenSample(sample));
+                if self.error {
+                    return Err(self.status.clone());
+                }
+                let title = self.require_active_image()?.title();
+                Ok(AutomationOutcome::Immediate(title))
+            }
+            "save_jpeg" | "save_bmp" | "save_gif" => {
+                if rest.is_empty() {
+                    return Err(format!("{verb} requires a path"));
+                }
+                let image = self.require_active_image()?;
+                let source =
+                    (!image.source.as_os_str().is_empty()).then_some(image.source.as_path());
+                let path = Path::new(rest);
+                let res = match verb {
+                    "save_jpeg" => save_plane_jpeg(path, source, image.plane(), 85),
+                    "save_bmp" => save_plane_bmp(path, source, image.plane()),
+                    _ => save_plane_gif(path, source, image.plane()),
+                };
+                res.map_err(|error| error.to_string())?;
+                Ok(AutomationOutcome::Immediate(rest.to_owned()))
+            }
+            "overlay_add" => {
+                self.require_active_image()?;
+                let stroke = self.options.selection_color;
+                let width = self.options.line_width.max(1);
+                self.error = false;
+                self.apply_extended_dialog(
+                    ctx,
+                    ExtendedDialogApply::OverlayAddSelection {
+                        stroke,
+                        width,
+                        fill: None,
+                        label: None,
+                    },
+                );
+                if self.error {
+                    return Err(self.status.clone());
+                }
+                Ok(AutomationOutcome::Immediate(self.status.clone()))
+            }
+            "smooth" | "sharpen" | "find_edges" | "enhance_contrast" | "skeletonize"
+            | "distance_map" | "watershed" | "voronoi" | "fft" | "ifft" | "flatten"
+            | "summarize" | "clear_results" | "repeat_command" | "show_info" | "cascade"
+            | "tile" => {
+                let action = match verb {
+                    "smooth" => Action::Smooth,
+                    "sharpen" => Action::Sharpen,
+                    "find_edges" => Action::FindEdges,
+                    "enhance_contrast" => Action::EnhanceContrast,
+                    "skeletonize" => Action::Skeletonize,
+                    "distance_map" => Action::DistanceMap,
+                    "watershed" => Action::Watershed,
+                    "voronoi" => Action::Voronoi,
+                    "fft" => Action::FftForward,
+                    "ifft" => Action::FftInverse,
+                    "flatten" => Action::OverlayFlatten,
+                    "summarize" => Action::Summarize,
+                    "clear_results" => Action::ClearResults,
+                    "repeat_command" => Action::RepeatCommand,
+                    "show_info" => Action::ShowInfo,
+                    "cascade" => Action::WindowCascade,
+                    _ => Action::WindowTile,
+                };
+                self.error = false;
+                self.perform(ctx, action);
+                if self.error {
+                    return Err(self.status.clone());
+                }
+                Ok(AutomationOutcome::Immediate(self.status.clone()))
+            }
+            "scale_image" => {
+                let [width, height] = parse_u32s::<2>(rest, "scale_image <width> <height>")?;
+                self.require_active_image()?;
+                self.error = false;
+                self.apply_extended_dialog(
+                    ctx,
+                    ExtendedDialogApply::Scale {
+                        width: width.max(1),
+                        height: height.max(1),
+                        interpolation: Interpolation::Bilinear,
+                        process_stack: true,
+                    },
+                );
+                if self.error {
+                    return Err(self.status.clone());
+                }
+                Ok(AutomationOutcome::Immediate(format!(
+                    "scale={width}x{height}"
+                )))
+            }
+            "rotate_image" => {
+                let angle_deg: f64 = rest
+                    .trim()
+                    .parse()
+                    .map_err(|_| "Usage: rotate_image <angle_deg>".to_owned())?;
+                self.require_active_image()?;
+                self.error = false;
+                self.apply_extended_dialog(
+                    ctx,
+                    ExtendedDialogApply::RotateArbitrary {
+                        angle_deg,
+                        interpolation: Interpolation::Bilinear,
+                        enlarge: false,
+                        fill: 0,
+                        process_stack: true,
+                    },
+                );
+                if self.error {
+                    return Err(self.status.clone());
+                }
+                Ok(AutomationOutcome::Immediate(format!("rotate={angle_deg}")))
+            }
+            "run_macro" => {
+                if rest.trim().is_empty() {
+                    return Err("run_macro requires macro source".into());
+                }
+                let msg = self.execute_macro_source(ctx, rest)?;
+                Ok(AutomationOutcome::Immediate(msg))
+            }
+            "run_extension" => {
+                if rest.trim().is_empty() {
+                    return Err("run_extension requires JSON manifest".into());
+                }
+                self.error = false;
+                self.run_extension_json(ctx, rest);
+                if self.error {
+                    return Err(self.status.clone());
+                }
+                Ok(AutomationOutcome::Immediate(self.status.clone()))
+            }
             "state" => {
                 let images = self.images.len();
                 let results = self.results.len();
@@ -716,16 +1186,22 @@ impl Desktop {
                     .iter()
                     .find(|image| Some(image.id) == self.active)
                 {
+                    let lut_str = image
+                        .lut
+                        .to_canvas_lut()
+                        .map_or_else(|| image.lut.label().to_owned(), |l| format!("{l:?}"));
                     format!(
-                        "active={};images={images};c={};z={};t={};composite={};lut={:?};scale={:.4};results={results};rois={rois};status={status};error={error};color_mode={:?}",
+                        "active={};images={images};c={};z={};t={};composite={};lut={lut_str};scale={:.4};results={results};rois={rois};status={status};error={error};color_mode={:?};dirty={};undo={};redo={}",
                         image.title(),
                         image.channel + 1,
                         image.slice + 1,
                         image.frame + 1,
                         image.is_composite(),
-                        image.lut,
                         image.canvas.scale(),
-                        image.color_mode
+                        image.color_mode,
+                        image.dirty,
+                        image.undo_stack.len(),
+                        image.redo_stack.len(),
                     )
                 } else {
                     format!(
@@ -852,6 +1328,60 @@ pub(crate) fn parse_lut(name: &str) -> Result<Lut, String> {
         "magenta" => Ok(Lut::Magenta),
         "yellow" => Ok(Lut::Yellow),
         other => Err(format!("Unknown LUT '{other}'")),
+    }
+}
+
+fn parse_active_tool(name: &str) -> Result<ActiveTool, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "rectangle" | "rect" => Ok(ActiveTool::Rectangle),
+        "rounded_rect" | "roundedrect" => Ok(ActiveTool::RoundedRect),
+        "oval" | "ellipse" => Ok(ActiveTool::Oval),
+        "selection_brush" | "selectionbrush" | "brush" => Ok(ActiveTool::SelectionBrush),
+        "polygon" => Ok(ActiveTool::Polygon),
+        "freehand" => Ok(ActiveTool::Freehand),
+        "line" | "straight_line" => Ok(ActiveTool::Line),
+        "polyline" | "segmented_line" => Ok(ActiveTool::Polyline),
+        "freeline" | "freehand_line" => Ok(ActiveTool::Freeline),
+        "angle" => Ok(ActiveTool::Angle),
+        "point" => Ok(ActiveTool::Point),
+        "multipoint" | "multi_point" => Ok(ActiveTool::MultiPoint),
+        "wand" => Ok(ActiveTool::Wand),
+        "text" => Ok(ActiveTool::Text),
+        "zoom" => Ok(ActiveTool::Zoom),
+        "pan" | "hand" => Ok(ActiveTool::Pan),
+        "color_picker" | "picker" => Ok(ActiveTool::ColorPicker),
+        "paintbrush" => Ok(ActiveTool::Paintbrush),
+        "flood_fill" | "flood" => Ok(ActiveTool::FloodFill),
+        "arrow" => Ok(ActiveTool::Arrow),
+        other => Err(format!("Unknown active tool '{other}'")),
+    }
+}
+
+fn parse_sample_kind(name: &str) -> Result<SampleKind, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "blobs" => Ok(SampleKind::Blobs),
+        "fluorescent_cells" | "fluorescent" | "cells" => Ok(SampleKind::FluorescentCells),
+        "confocal_series" | "confocal" => Ok(SampleKind::ConfocalSeries),
+        "m51_galaxy" | "m51" => Ok(SampleKind::M51Galaxy),
+        "gel_lanes" | "gel" => Ok(SampleKind::GelLanes),
+        "hela_hyperstack" | "hela" => Ok(SampleKind::HeLaHyperstack),
+        "ramp" => Ok(SampleKind::Ramp),
+        "color_wheel" | "colorwheel" => Ok(SampleKind::ColorWheel),
+        "test_chart" | "testchart" => Ok(SampleKind::TestChart),
+        "mandelbrot" => Ok(SampleKind::Mandelbrot),
+        other => Err(format!("Unknown sample '{other}'")),
+    }
+}
+
+fn parse_projection_method(name: &str) -> Result<ProjectionMethod, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "max" | "maximum" => Ok(ProjectionMethod::Max),
+        "min" | "minimum" => Ok(ProjectionMethod::Min),
+        "average" | "avg" | "mean" => Ok(ProjectionMethod::Average),
+        "sum" => Ok(ProjectionMethod::Sum),
+        "stddev" | "std" | "sd" => Ok(ProjectionMethod::StdDev),
+        "median" | "med" => Ok(ProjectionMethod::Median),
+        other => Err(format!("Unknown z_project method '{other}'")),
     }
 }
 
@@ -1111,5 +1641,335 @@ mod tests {
         let state = ok(desktop.run_automation(&ctx, "state"));
         assert!(state.contains("composite=true;"));
         assert!(state.contains("color_mode=Composite"));
+    }
+
+    #[test]
+    fn wave4_automation_verbs_cover_edit_stack_binary_and_particles() {
+        use super::{AutomationOutcome, Desktop};
+        use eframe::egui::Context;
+        use imagejrs_core::{Axes, PixelType, Plane, Samples, Stack, open_image};
+
+        let ctx = Context::default();
+        let mut desktop = Desktop::new(&ctx, None);
+        let ok = |out: Result<AutomationOutcome, String>| match out.unwrap() {
+            AutomationOutcome::Immediate(msg) => msg,
+            _ => panic!("expected immediate outcome"),
+        };
+
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "new_image w4 gray8 8 8 10")),
+            "w4"
+        );
+        assert_eq!(ok(desktop.run_automation(&ctx, "math_op mul 3")), "mul=3");
+        assert_eq!(ok(desktop.run_automation(&ctx, "math_op div 2")), "div=2");
+        assert_eq!(ok(desktop.run_automation(&ctx, "invert")), "invert");
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "select_rect 1 1 4 4")),
+            "rect=1,1..4,4"
+        );
+        assert_eq!(ok(desktop.run_automation(&ctx, "fill 200")), "fill=200");
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "clear_outside 0")),
+            "clear_outside=0"
+        );
+        assert!(ok(desktop.run_automation(&ctx, "undo")).contains("undo_steps="));
+        assert!(ok(desktop.run_automation(&ctx, "redo")).contains("redo_steps="));
+
+        // Build a 3-slice stack for z_project, duplicate, save_tiff_stack, auto_threshold, binary_op, analyze_particles.
+        let mut donut = vec![0u8; 64];
+        for y in 2..6 {
+            for x in 2..6 {
+                if !(x == 3 && y == 3) {
+                    donut[y * 8 + x] = 220;
+                }
+            }
+        }
+        donut[0] = 220; // edge pixel
+        let s0 = Plane::from_samples(8, 8, Samples::Gray8(donut)).unwrap();
+        let s1 = Plane::blank(8, 8, PixelType::Gray8, 20).unwrap();
+        let s2 = Plane::blank(8, 8, PixelType::Gray8, 60).unwrap();
+        let stack = Stack::from_planes(
+            vec![s0, s1, s2],
+            Axes {
+                channels: 1,
+                slices: 3,
+                frames: 1,
+            },
+        )
+        .unwrap();
+        desktop.add_image(
+            &ctx,
+            super::Opened {
+                source: std::path::PathBuf::new(),
+                title: Some("stk".into()),
+                stack,
+                roi: None,
+                contrast: super::Contrast::from_levels(0, 255),
+            },
+        );
+
+        let stack_path = std::env::temp_dir().join("imagejrs_wave4_stack.tif");
+        let _ = std::fs::remove_file(&stack_path);
+        ok(desktop.run_automation(&ctx, &format!("save_tiff_stack {}", stack_path.display())));
+        let reopened = open_image(&stack_path).unwrap();
+        let _ = std::fs::remove_file(&stack_path);
+        assert_eq!(reopened.axes.slices, 3);
+
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "duplicate title=stk-sub slices=2-3")),
+            "stk-sub"
+        );
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "z_project average 1 2")),
+            "AVG_stk-sub"
+        );
+        let avg_meas = ok(desktop.run_automation(&ctx, "measure"));
+        assert!(avg_meas.contains("mean=40;"));
+
+        assert_eq!(ok(desktop.run_automation(&ctx, "activate stk")), "stk");
+        assert!(
+            ok(desktop.run_automation(&ctx, "auto_threshold otsu apply")).contains("applied=true")
+        );
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "binary_op fill_holes")),
+            "binary=fill_holes"
+        );
+        let ap = ok(desktop.run_automation(
+            &ctx,
+            "analyze_particles exclude_edges add_to_manager show=masks",
+        ));
+        assert!(ap.contains("particles=1;"));
+        assert!(ap.contains("active=Mask of stk"));
+    }
+
+    #[test]
+    fn wave3_automation_tool_selection_and_wand_angle_multipoint() {
+        use super::{AutomationOutcome, Desktop};
+        use eframe::egui::Context;
+
+        let ctx = Context::default();
+        let mut desktop = Desktop::new(&ctx, None);
+        let ok = |out: Result<AutomationOutcome, String>| match out.unwrap() {
+            AutomationOutcome::Immediate(msg) => msg,
+            _ => panic!("expected immediate outcome"),
+        };
+
+        assert!(ok(desktop.run_automation(&ctx, "tool wand")).contains("Wand"));
+        assert!(ok(desktop.run_automation(&ctx, "tool paintbrush")).contains("Paintbrush"));
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "sample blobs")),
+            "Blobs (25K)"
+        );
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "select_angle 10,10;20,10;20,20")),
+            "angle=3"
+        );
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "select_multipoint 5,5;15,15;25,25")),
+            "multipoint=3"
+        );
+        let w = ok(desktop.run_automation(&ctx, "wand 128 128 20 four"));
+        assert_eq!(w, "wand=128,128");
+    }
+
+    #[test]
+    fn wave3_automation_sample_loader_and_26_luts() {
+        use super::{AutomationOutcome, Desktop};
+        use eframe::egui::Context;
+
+        let ctx = Context::default();
+        let mut desktop = Desktop::new(&ctx, None);
+        let ok = |out: Result<AutomationOutcome, String>| match out.unwrap() {
+            AutomationOutcome::Immediate(msg) => msg,
+            _ => panic!("expected immediate outcome"),
+        };
+
+        assert_eq!(ok(desktop.run_automation(&ctx, "sample ramp")), "Ramp");
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "lut Viridis")),
+            "lut=Viridis"
+        );
+        let st = ok(desktop.run_automation(&ctx, "state"));
+        assert!(st.contains("lut=Viridis"));
+        assert_eq!(ok(desktop.run_automation(&ctx, "lut fire")), "lut=Fire");
+        let st2 = ok(desktop.run_automation(&ctx, "state"));
+        assert!(st2.contains("lut=Fire"));
+    }
+
+    #[test]
+    fn wave3_automation_filters_edges_sharpen_enhance_contrast() {
+        use super::{AutomationOutcome, Desktop};
+        use eframe::egui::Context;
+
+        let ctx = Context::default();
+        let mut desktop = Desktop::new(&ctx, None);
+        let ok = |out: Result<AutomationOutcome, String>| match out.unwrap() {
+            AutomationOutcome::Immediate(msg) => msg,
+            _ => panic!("expected immediate outcome"),
+        };
+        ok(desktop.run_automation(&ctx, "sample blobs"));
+        ok(desktop.run_automation(&ctx, "smooth"));
+        ok(desktop.run_automation(&ctx, "sharpen"));
+        ok(desktop.run_automation(&ctx, "find_edges"));
+        ok(desktop.run_automation(&ctx, "enhance_contrast"));
+    }
+
+    #[test]
+    fn wave3_automation_binary_skeletonize_distance_watershed_voronoi() {
+        use super::{AutomationOutcome, Desktop};
+        use eframe::egui::Context;
+
+        let ctx = Context::default();
+        let mut desktop = Desktop::new(&ctx, None);
+        let ok = |out: Result<AutomationOutcome, String>| match out.unwrap() {
+            AutomationOutcome::Immediate(msg) => msg,
+            _ => panic!("expected immediate outcome"),
+        };
+        ok(desktop.run_automation(&ctx, "sample blobs"));
+        ok(desktop.run_automation(&ctx, "auto_threshold otsu apply"));
+        ok(desktop.run_automation(&ctx, "distance_map"));
+        ok(desktop.run_automation(&ctx, "auto_threshold otsu apply"));
+        ok(desktop.run_automation(&ctx, "watershed"));
+        ok(desktop.run_automation(&ctx, "voronoi"));
+        ok(desktop.run_automation(&ctx, "skeletonize"));
+    }
+
+    #[test]
+    fn wave3_automation_fft_and_ifft_roundtrip() {
+        use super::{AutomationOutcome, Desktop};
+        use eframe::egui::Context;
+
+        let ctx = Context::default();
+        let mut desktop = Desktop::new(&ctx, None);
+        let ok = |out: Result<AutomationOutcome, String>| match out.unwrap() {
+            AutomationOutcome::Immediate(msg) => msg,
+            _ => panic!("expected immediate outcome"),
+        };
+        ok(desktop.run_automation(&ctx, "sample blobs"));
+        let fft_msg = ok(desktop.run_automation(&ctx, "fft"));
+        assert!(fft_msg.contains("FFT"));
+        let ifft_msg = ok(desktop.run_automation(&ctx, "ifft"));
+        assert!(ifft_msg.contains("Inverse FFT"));
+    }
+
+    #[test]
+    fn wave3_automation_overlay_flatten_and_summarize() {
+        use super::{AutomationOutcome, Desktop};
+        use eframe::egui::Context;
+
+        let ctx = Context::default();
+        let mut desktop = Desktop::new(&ctx, None);
+        let ok = |out: Result<AutomationOutcome, String>| match out.unwrap() {
+            AutomationOutcome::Immediate(msg) => msg,
+            _ => panic!("expected immediate outcome"),
+        };
+        ok(desktop.run_automation(&ctx, "new_image ov gray8 16 16 40"));
+        ok(desktop.run_automation(&ctx, "select_rect 2 2 12 12"));
+        ok(desktop.run_automation(&ctx, "measure"));
+        ok(desktop.run_automation(&ctx, "measure"));
+        ok(desktop.run_automation(&ctx, "summarize"));
+        assert_eq!(desktop.results.len(), 6);
+        ok(desktop.run_automation(&ctx, "overlay_add"));
+        ok(desktop.run_automation(&ctx, "flatten"));
+        ok(desktop.run_automation(&ctx, "clear_results"));
+        assert!(desktop.results.is_empty());
+    }
+
+    #[test]
+    fn wave3_automation_scale_and_rotate_image() {
+        use super::{AutomationOutcome, Desktop};
+        use eframe::egui::Context;
+
+        let ctx = Context::default();
+        let mut desktop = Desktop::new(&ctx, None);
+        let ok = |out: Result<AutomationOutcome, String>| match out.unwrap() {
+            AutomationOutcome::Immediate(msg) => msg,
+            _ => panic!("expected immediate outcome"),
+        };
+        ok(desktop.run_automation(&ctx, "new_image geo gray8 16 16 10"));
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "scale_image 32 24")),
+            "scale=32x24"
+        );
+        let dims = {
+            let p = desktop.active_image().unwrap().plane();
+            (p.width(), p.height())
+        };
+        assert_eq!(dims, (32, 24));
+        assert_eq!(
+            ok(desktop.run_automation(&ctx, "rotate_image 45")),
+            "rotate=45"
+        );
+    }
+
+    #[test]
+    fn wave3_automation_macro_and_extension_execution() {
+        use super::{AutomationOutcome, Desktop};
+        use eframe::egui::Context;
+
+        let ctx = Context::default();
+        let mut desktop = Desktop::new(&ctx, None);
+        let ok = |out: Result<AutomationOutcome, String>| match out.unwrap() {
+            AutomationOutcome::Immediate(msg) => msg,
+            _ => panic!("expected immediate outcome"),
+        };
+        ok(desktop.run_automation(&ctx, "new_image mac gray8 12 12 0"));
+        let mac = ok(desktop.run_automation(&ctx, "run_macro run(\"Invert\");"));
+        assert!(mac.contains("Executed "));
+        let ext = ok(desktop.run_automation(
+            &ctx,
+            &format!(
+                "run_extension {}",
+                super::super::macro_engine::EXAMPLES[0].1
+            ),
+        ));
+        assert!(!ext.is_empty());
+    }
+
+    #[test]
+    fn wave3_automation_save_jpeg_bmp_gif_exports() {
+        use super::{AutomationOutcome, Desktop};
+        use eframe::egui::Context;
+
+        let ctx = Context::default();
+        let mut desktop = Desktop::new(&ctx, None);
+        let ok = |out: Result<AutomationOutcome, String>| match out.unwrap() {
+            AutomationOutcome::Immediate(msg) => msg,
+            _ => panic!("expected immediate outcome"),
+        };
+        ok(desktop.run_automation(&ctx, "new_image exp gray8 10 10 80"));
+        let tmp = std::env::temp_dir();
+        for (verb, ext) in [
+            ("save_jpeg", "jpg"),
+            ("save_bmp", "bmp"),
+            ("save_gif", "gif"),
+        ] {
+            let p = tmp.join(format!("imagejrs_auto_export.{ext}"));
+            let _ = std::fs::remove_file(&p);
+            ok(desktop.run_automation(&ctx, &format!("{verb} {}", p.display())));
+            assert!(p.exists(), "{ext} export missing");
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    #[test]
+    fn wave3_automation_cascade_tile_show_info_and_repeat_command() {
+        use super::{AutomationOutcome, Desktop};
+        use eframe::egui::Context;
+
+        let ctx = Context::default();
+        let mut desktop = Desktop::new(&ctx, None);
+        let ok = |out: Result<AutomationOutcome, String>| match out.unwrap() {
+            AutomationOutcome::Immediate(msg) => msg,
+            _ => panic!("expected immediate outcome"),
+        };
+        ok(desktop.run_automation(&ctx, "sample blobs"));
+        ok(desktop.run_automation(&ctx, "sample ramp"));
+        ok(desktop.run_automation(&ctx, "cascade"));
+        ok(desktop.run_automation(&ctx, "tile"));
+        ok(desktop.run_automation(&ctx, "show_info"));
+        assert!(desktop.info_window.open);
+        ok(desktop.run_automation(&ctx, "invert"));
+        ok(desktop.run_automation(&ctx, "repeat_command"));
     }
 }

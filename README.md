@@ -47,3 +47,7 @@ The CI configuration targets Windows, Linux and macOS. The [M1 viewer review](do
 ## Project plan
 
 The roadmap starts with a two-image desktop trial, then covers core command parity and benchmarks against the same Fiji installation. [Project roadmap](PROJECT_PLAN.md#5-里程碑与验收) · [Desktop, command and performance acceptance plan](docs/fiji-parity-plan.md) · [Product scope and 0.1.0 history](docs/adr/ADR-001-product-scope.md)
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

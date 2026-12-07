@@ -3,6 +3,7 @@ name = "imagejrs-core"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
+license.workspace = true
 
 [dependencies]
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png"] }

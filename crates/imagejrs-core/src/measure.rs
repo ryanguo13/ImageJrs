@@ -10,6 +10,20 @@ pub struct RectRoi {
     pub y1: u32,
 }
 
+impl RectRoi {
+    pub fn width(self) -> u32 {
+        self.x1.saturating_sub(self.x0)
+    }
+
+    pub fn height(self) -> u32 {
+        self.y1.saturating_sub(self.y0)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.x0 >= self.x1 || self.y0 >= self.y1
+    }
+}
+
 /// A measurement of the supplied plane in its original intensity units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RoiMeasurement {
@@ -155,7 +169,17 @@ pub(crate) fn selection_samples<'a>(
         }
         _ => None,
     };
-    let y_end = if straight.is_some() || poly.is_some() {
+    let angle = match selection {
+        Some(Selection::Angle([p0, p1, p2])) => {
+            Some(line_pixels(*p1, *p0).chain(line_pixels(*p1, *p2).skip(1)))
+        }
+        _ => None,
+    };
+    let multipoint = match selection {
+        Some(Selection::MultiPoint(points)) => Some(points.iter().copied()),
+        _ => None,
+    };
+    let y_end = if straight.is_some() || poly.is_some() || angle.is_some() || multipoint.is_some() {
         roi.y0
     } else {
         roi.y1
@@ -167,6 +191,8 @@ pub(crate) fn selection_samples<'a>(
         .into_iter()
         .flatten()
         .chain(poly.into_iter().flatten())
+        .chain(angle.into_iter().flatten())
+        .chain(multipoint.into_iter().flatten())
         .chain(area)
         .map(move |[x, y]| plane.sample(x, y).expect("validated ROI bounds"))
 }

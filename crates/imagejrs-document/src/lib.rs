@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 const VERSION: u64 = 1;
 const SOFTWARE_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_SESSION_BYTES: u64 = 256 * 1024;
+const MAX_RESULTS_CSV_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct RestoredSession {
@@ -44,6 +45,93 @@ pub struct ResultsRow {
     pub area: f64,
     pub area_unit: String,
     pub length: Option<f64>,
+    pub perimeter: Option<f64>,
+    pub circularity: Option<f64>,
+    pub mode: Option<f64>,
+    pub median: Option<f64>,
+    pub centroid_x: Option<f64>,
+    pub centroid_y: Option<f64>,
+    pub xm: Option<f64>,
+    pub ym: Option<f64>,
+    pub bx: Option<f64>,
+    pub by: Option<f64>,
+    pub major: Option<f64>,
+    pub minor: Option<f64>,
+    pub angle: Option<f64>,
+    pub aspect_ratio: Option<f64>,
+    pub roundness: Option<f64>,
+    pub solidity: Option<f64>,
+    pub feret: Option<f64>,
+    pub min_feret: Option<f64>,
+    pub feret_angle: Option<f64>,
+    pub int_den: Option<f64>,
+    pub raw_int_den: Option<f64>,
+    pub skewness: Option<f64>,
+    pub kurtosis: Option<f64>,
+    pub area_fraction: Option<f64>,
+    pub label: Option<String>,
+}
+
+impl Default for ResultsRow {
+    fn default() -> Self {
+        Self {
+            source: PathBuf::new(),
+            title: String::new(),
+            measurement: imagejrs_core::IntensityMeasurement {
+                roi: RectRoi {
+                    x0: 0,
+                    y0: 0,
+                    x1: 0,
+                    y1: 0,
+                },
+                count: 0,
+                sum: 0.0,
+                mean: 0.0,
+                min: 0.0,
+                max: 0.0,
+                std_dev: 0.0,
+            },
+            channel: 0,
+            slice: 0,
+            frame: 0,
+            area: 0.0,
+            area_unit: String::new(),
+            length: None,
+            perimeter: None,
+            circularity: None,
+            mode: None,
+            median: None,
+            centroid_x: None,
+            centroid_y: None,
+            xm: None,
+            ym: None,
+            bx: None,
+            by: None,
+            major: None,
+            minor: None,
+            angle: None,
+            aspect_ratio: None,
+            roundness: None,
+            solidity: None,
+            feret: None,
+            min_feret: None,
+            feret_angle: None,
+            int_den: None,
+            raw_int_den: None,
+            skewness: None,
+            kurtosis: None,
+            area_fraction: None,
+            label: None,
+        }
+    }
+}
+
+fn collect_protected_sources(protected_sources: &[PathBuf]) -> std::collections::BTreeSet<&Path> {
+    protected_sources
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect()
 }
 
 /// Atomically save a derived TIFF and protect the originating file by identity.
@@ -58,6 +146,40 @@ pub fn save_plane_tiff(
     })
 }
 
+/// Atomically overwrite a TIFF plane in place (intended for `File > Save`).
+pub fn overwrite_plane_tiff(
+    path: &Path,
+    plane: &Plane,
+    calibration: Option<&imagejrs_core::Calibration>,
+) -> Result<(), DocumentError> {
+    output::write_atomic_overwrite(path, |file| {
+        imagejrs_core::write_tiff(file, plane, calibration).map_err(io::Error::other)
+    })
+}
+
+/// Atomically save a full stack TIFF and protect originating source files by identity.
+pub fn save_stack_tiff(
+    destination: &Path,
+    stack: &imagejrs_core::Stack,
+    protected_sources: &[PathBuf],
+) -> Result<(), DocumentError> {
+    output::replace_protecting(
+        destination,
+        collect_protected_sources(protected_sources),
+        |file| imagejrs_core::write_tiff_stack(file, stack).map_err(io::Error::other),
+    )
+}
+
+/// Atomically overwrite a full stack TIFF in place (intended for `File > Save`).
+pub fn overwrite_stack_tiff(
+    path: &Path,
+    stack: &imagejrs_core::Stack,
+) -> Result<(), DocumentError> {
+    output::write_atomic_overwrite(path, |file| {
+        imagejrs_core::write_tiff_stack(file, stack).map_err(io::Error::other)
+    })
+}
+
 pub fn save_plane_png(
     destination: &Path,
     source: Option<&Path>,
@@ -67,6 +189,257 @@ pub fn save_plane_png(
         imagejrs_core::write_png(file, plane).map_err(io::Error::other)
     })
 }
+
+/// Atomically save a derived JPEG image and protect the originating file by identity.
+pub fn save_plane_jpeg(
+    destination: &Path,
+    source: Option<&Path>,
+    plane: &Plane,
+    quality: u8,
+) -> Result<(), DocumentError> {
+    output::replace_protecting(destination, source, |file| {
+        imagejrs_core::formats::write_jpeg(file, plane, quality).map_err(io::Error::other)
+    })
+}
+
+/// Atomically save a derived BMP image and protect the originating file by identity.
+pub fn save_plane_bmp(
+    destination: &Path,
+    source: Option<&Path>,
+    plane: &Plane,
+) -> Result<(), DocumentError> {
+    output::replace_protecting(destination, source, |file| {
+        imagejrs_core::formats::write_bmp(file, plane).map_err(io::Error::other)
+    })
+}
+
+/// Atomically save a derived single-frame GIF image and protect the originating file by identity.
+pub fn save_plane_gif(
+    destination: &Path,
+    source: Option<&Path>,
+    plane: &Plane,
+) -> Result<(), DocumentError> {
+    output::replace_protecting(destination, source, |file| {
+        imagejrs_core::formats::write_gif_plane(file, plane).map_err(io::Error::other)
+    })
+}
+
+/// Atomically save an entire stack as an animated GIF and protect originating source files by identity.
+pub fn save_stack_gif(
+    destination: &Path,
+    stack: &imagejrs_core::Stack,
+    fps: u16,
+    protected_sources: &[PathBuf],
+) -> Result<(), DocumentError> {
+    output::replace_protecting(
+        destination,
+        collect_protected_sources(protected_sources),
+        |file| imagejrs_core::formats::write_gif_stack(file, stack, fps).map_err(io::Error::other),
+    )
+}
+
+/// Atomically save a plane as an ImageJ tab-delimited text image and protect the originating file by identity.
+pub fn save_text_image(
+    destination: &Path,
+    source: Option<&Path>,
+    plane: &Plane,
+) -> Result<(), DocumentError> {
+    output::replace_protecting(destination, source, |file| {
+        imagejrs_core::formats::write_text_image(file, plane).map_err(io::Error::other)
+    })
+}
+
+/// Atomically save a stack as raw big-endian binary pixels and protect originating source files by identity.
+pub fn save_raw(
+    destination: &Path,
+    stack: &imagejrs_core::Stack,
+    protected_sources: &[PathBuf],
+) -> Result<(), DocumentError> {
+    output::replace_protecting(
+        destination,
+        collect_protected_sources(protected_sources),
+        |file| imagejrs_core::formats::write_raw(file, stack).map_err(io::Error::other),
+    )
+}
+
+/// Atomically save a 256-entry RGB lookup table in classic 768-byte binary `.lut` format.
+pub fn save_lut(destination: &Path, table: &[[u8; 3]; 256]) -> Result<(), DocumentError> {
+    output::replace_protecting(destination, [], |file| {
+        imagejrs_core::formats::write_lut(file, table).map_err(io::Error::other)
+    })
+}
+
+/// Atomically save each plane in `stack` as sequential files `{prefix}{index:04}.{ext}` inside `dir`.
+pub fn save_image_sequence(
+    dir: &Path,
+    prefix: &str,
+    ext: &str,
+    stack: &imagejrs_core::Stack,
+) -> Result<Vec<PathBuf>, DocumentError> {
+    let planes = stack.planes();
+    if planes.is_empty() {
+        return Err(io_error(
+            "save image sequence",
+            dir,
+            io::Error::new(io::ErrorKind::InvalidInput, "stack cannot be empty"),
+        ));
+    }
+    if prefix.contains(['/', '\\', '\0']) || prefix == "." || prefix == ".." {
+        return Err(invalid_path(dir, "invalid image sequence filename prefix"));
+    }
+    let ext_clean = ext.strip_prefix('.').unwrap_or(ext);
+    if ext_clean.is_empty() || ext_clean.contains(['/', '\\', '\0', '.']) {
+        return Err(invalid_path(dir, "invalid image sequence extension"));
+    }
+    let ext_lower = ext_clean.to_ascii_lowercase();
+    if !matches!(
+        ext_lower.as_str(),
+        "tif" | "tiff" | "png" | "jpg" | "jpeg" | "bmp" | "gif" | "txt" | "tsv"
+    ) {
+        return Err(invalid_path(
+            &dir.join(format!("{prefix}0000.{ext_clean}")),
+            "unsupported image sequence extension",
+        ));
+    }
+    if ext_lower == "png"
+        && planes
+            .iter()
+            .any(|plane| matches!(plane.samples(), imagejrs_core::Samples::Gray32(_)))
+    {
+        return Err(io_error(
+            "save image sequence",
+            dir,
+            io::Error::other(ImageError::Unsupported(
+                "PNG cannot store 32-bit float grayscale".into(),
+            )),
+        ));
+    }
+    match fs::metadata(dir) {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(invalid_path(dir, "expected an output directory"));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir).map_err(|e| io_error("create output directory", dir, e))?;
+        }
+        Err(err) => return Err(io_error("check output directory", dir, err)),
+    }
+
+    let mut written = Vec::with_capacity(planes.len());
+    for (idx, plane) in planes.iter().enumerate() {
+        let file_path = dir.join(format!("{prefix}{idx:04}.{ext_clean}"));
+        output::replace_protecting(&file_path, [], |file| {
+            let res = match ext_lower.as_str() {
+                "tif" | "tiff" => {
+                    imagejrs_core::write_tiff(file, plane, stack.calibration.as_ref())
+                }
+                "png" => imagejrs_core::write_png(file, plane),
+                "jpg" | "jpeg" => imagejrs_core::formats::write_jpeg(file, plane, 95),
+                "bmp" => imagejrs_core::formats::write_bmp(file, plane),
+                "gif" => imagejrs_core::formats::write_gif_plane(file, plane),
+                "txt" | "tsv" => imagejrs_core::formats::write_text_image(file, plane),
+                _ => unreachable!("extension validated above"),
+            };
+            res.map_err(io::Error::other)
+        })?;
+        written.push(file_path);
+    }
+    Ok(written)
+}
+
+struct ExtColumnSpec {
+    header: &'static str,
+    aliases: &'static [&'static str],
+    get_opt: fn(&ResultsRow) -> Option<String>,
+    set_opt: fn(&mut ResultsRow, &str) -> Result<(), String>,
+}
+
+macro_rules! f64_ext_col {
+    ($field:ident, $header:literal, $aliases:expr) => {
+        ExtColumnSpec {
+            header: $header,
+            aliases: $aliases,
+            get_opt: |row| row.$field.map(|value| value.to_string()),
+            set_opt: |row, raw| {
+                row.$field = if raw.is_empty() {
+                    None
+                } else {
+                    Some(
+                        raw.parse::<f64>()
+                            .map_err(|err| format!("invalid {} '{raw}': {err}", $header))?,
+                    )
+                };
+                Ok(())
+            },
+        }
+    };
+}
+
+const EXT_RESULTS_COLUMNS: &[ExtColumnSpec] = &[
+    f64_ext_col!(mode, "Mode", &["mode"]),
+    f64_ext_col!(median, "Median", &["median"]),
+    f64_ext_col!(
+        centroid_x,
+        "CentroidX",
+        &["centroidx", "centroid_x", "centroid x"]
+    ),
+    f64_ext_col!(
+        centroid_y,
+        "CentroidY",
+        &["centroidy", "centroid_y", "centroid y"]
+    ),
+    f64_ext_col!(xm, "XM", &["xm"]),
+    f64_ext_col!(ym, "YM", &["ym"]),
+    f64_ext_col!(bx, "BX", &["bx"]),
+    f64_ext_col!(by, "BY", &["by"]),
+    f64_ext_col!(major, "Major", &["major"]),
+    f64_ext_col!(minor, "Minor", &["minor"]),
+    f64_ext_col!(angle, "Angle", &["angle"]),
+    f64_ext_col!(
+        aspect_ratio,
+        "AR",
+        &["ar", "aspectratio", "aspect_ratio", "aspect ratio"]
+    ),
+    f64_ext_col!(roundness, "Round", &["round", "roundness"]),
+    f64_ext_col!(solidity, "Solidity", &["solidity"]),
+    f64_ext_col!(feret, "Feret", &["feret"]),
+    f64_ext_col!(
+        min_feret,
+        "MinFeret",
+        &["minferet", "min_feret", "min feret"]
+    ),
+    f64_ext_col!(
+        feret_angle,
+        "FeretAngle",
+        &["feretangle", "feret_angle", "feret angle"]
+    ),
+    f64_ext_col!(int_den, "IntDen", &["intden", "int_den", "int den"]),
+    f64_ext_col!(
+        raw_int_den,
+        "RawIntDen",
+        &["rawintden", "raw_int_den", "raw int den"]
+    ),
+    f64_ext_col!(skewness, "Skew", &["skew", "skewness"]),
+    f64_ext_col!(kurtosis, "Kurt", &["kurt", "kurtosis"]),
+    f64_ext_col!(
+        area_fraction,
+        "%Area",
+        &["%area", "areafraction", "area_fraction", "area fraction"]
+    ),
+    ExtColumnSpec {
+        header: "Label",
+        aliases: &["label"],
+        get_opt: |row| row.label.clone(),
+        set_opt: |row, raw| {
+            row.label = if raw.is_empty() {
+                None
+            } else {
+                Some(raw.to_owned())
+            };
+            Ok(())
+        },
+    },
+];
 
 /// Save the complete Results table, retaining the full precision of its measurements.
 pub fn export_results_csv(destination: &Path, rows: &[ResultsRow]) -> Result<(), DocumentError> {
@@ -84,11 +457,15 @@ pub fn export_results_csv(destination: &Path, rows: &[ResultsRow]) -> Result<(),
         .map(|row| row.source.as_path())
         .filter(|path| !path.as_os_str().is_empty())
         .collect();
+    let active_ext: Vec<&ExtColumnSpec> = EXT_RESULTS_COLUMNS
+        .iter()
+        .filter(|col| rows.iter().any(|row| (col.get_opt)(row).is_some()))
+        .collect();
     output::replace_protecting(destination, sources, |file| {
         let mut writer = csv::WriterBuilder::new()
             .terminator(csv::Terminator::CRLF)
             .from_writer(file);
-        writer.write_record([
+        let mut header: Vec<&str> = vec![
             "Row",
             "Area",
             "Mean",
@@ -107,11 +484,17 @@ pub fn export_results_csv(destination: &Path, rows: &[ResultsRow]) -> Result<(),
             "Area Unit",
             "StdDev",
             "Length",
-        ])?;
+            "Perimeter",
+            "Circularity",
+        ];
+        for col in &active_ext {
+            header.push(col.header);
+        }
+        writer.write_record(header)?;
         for (index, row) in rows.iter().enumerate() {
             let value = &row.measurement;
             let roi = value.roi;
-            writer.write_record([
+            let mut record = vec![
                 (index + 1).to_string(),
                 row.area.to_string(),
                 value.mean.to_string(),
@@ -120,8 +503,8 @@ pub fn export_results_csv(destination: &Path, rows: &[ResultsRow]) -> Result<(),
                 row.title.clone(),
                 roi.x0.to_string(),
                 roi.y0.to_string(),
-                (roi.x1 - roi.x0).to_string(),
-                (roi.y1 - roi.y0).to_string(),
+                roi.width().to_string(),
+                roi.height().to_string(),
                 value.sum.to_string(),
                 row.channel.to_string(),
                 row.slice.to_string(),
@@ -132,10 +515,220 @@ pub fn export_results_csv(destination: &Path, rows: &[ResultsRow]) -> Result<(),
                 row.length
                     .map(|length| length.to_string())
                     .unwrap_or_default(),
-            ])?;
+                row.perimeter
+                    .map(|perimeter| perimeter.to_string())
+                    .unwrap_or_default(),
+                row.circularity
+                    .map(|circularity| circularity.to_string())
+                    .unwrap_or_default(),
+            ];
+            for col in &active_ext {
+                record.push((col.get_opt)(row).unwrap_or_default());
+            }
+            writer.write_record(record)?;
         }
         writer.flush()
     })
+}
+
+/// Import a Results CSV table produced by `export_results_csv` or compatible ImageJ tables.
+pub fn import_results_csv(path: &Path) -> Result<Vec<ResultsRow>, DocumentError> {
+    require_regular_file(path, "read results CSV")?;
+    let mut raw_bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| {
+            file.take(MAX_RESULTS_CSV_BYTES + 1)
+                .read_to_end(&mut raw_bytes)
+        })
+        .map_err(|error| io_error("read results CSV", path, error))?;
+    if raw_bytes.len() as u64 > MAX_RESULTS_CSV_BYTES {
+        return Err(io_error(
+            "read results CSV",
+            path,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Results CSV exceeds the {MAX_RESULTS_CSV_BYTES}-byte limit"),
+            ),
+        ));
+    }
+    let invalid_csv = |msg: String| {
+        io_error(
+            "parse results CSV",
+            path,
+            io::Error::new(io::ErrorKind::InvalidData, msg),
+        )
+    };
+    let text = std::str::from_utf8(&raw_bytes)
+        .map_err(|err| invalid_csv(format!("Results CSV must be valid UTF-8: {err}")))?;
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(true)
+        .from_reader(text.as_bytes());
+    let headers = reader
+        .headers()
+        .map_err(|err| invalid_csv(err.to_string()))?
+        .clone();
+    if headers.is_empty() {
+        return Err(invalid_csv("Results CSV is missing a header row".into()));
+    }
+
+    enum ColKind {
+        Ignore,
+        Source,
+        Area,
+        Mean,
+        Min,
+        Max,
+        Image,
+        X,
+        Y,
+        Width,
+        Height,
+        Sum,
+        Channel,
+        Slice,
+        Frame,
+        Count,
+        AreaUnit,
+        StdDev,
+        Length,
+        Perimeter,
+        Circularity,
+        Ext(&'static ExtColumnSpec),
+    }
+
+    let col_kinds: Vec<ColKind> = headers
+        .iter()
+        .map(|raw| {
+            let norm = raw.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "" | "row" => ColKind::Ignore,
+                "source" | "source_path" => ColKind::Source,
+                "area" => ColKind::Area,
+                "mean" => ColKind::Mean,
+                "min" => ColKind::Min,
+                "max" => ColKind::Max,
+                "image" => ColKind::Image,
+                "x" => ColKind::X,
+                "y" => ColKind::Y,
+                "width" => ColKind::Width,
+                "height" => ColKind::Height,
+                "sum" => ColKind::Sum,
+                "channel" => ColKind::Channel,
+                "slice" => ColKind::Slice,
+                "frame" => ColKind::Frame,
+                "count" => ColKind::Count,
+                "area unit" | "area_unit" => ColKind::AreaUnit,
+                "stddev" | "std_dev" => ColKind::StdDev,
+                "length" => ColKind::Length,
+                "perimeter" => ColKind::Perimeter,
+                "circularity" => ColKind::Circularity,
+                other => EXT_RESULTS_COLUMNS
+                    .iter()
+                    .find(|spec| spec.aliases.contains(&other))
+                    .map_or(ColKind::Ignore, ColKind::Ext),
+            }
+        })
+        .collect();
+
+    let parse_req_f64 = |val: &str, name: &str, row_num: usize| -> Result<f64, DocumentError> {
+        val.parse::<f64>()
+            .map_err(|err| invalid_csv(format!("row {row_num}: invalid {name} '{val}': {err}")))
+    };
+    let parse_opt_f64 =
+        |val: &str, name: &str, row_num: usize| -> Result<Option<f64>, DocumentError> {
+            if val.is_empty() {
+                Ok(None)
+            } else {
+                parse_req_f64(val, name, row_num).map(Some)
+            }
+        };
+
+    let mut rows = Vec::new();
+    for (idx, record_res) in reader.records().enumerate() {
+        let row_num = idx + 1;
+        let record = record_res.map_err(|err| invalid_csv(err.to_string()))?;
+        let mut row = ResultsRow::default();
+        let mut x0: u32 = 0;
+        let mut y0: u32 = 0;
+        let mut width: u32 = 0;
+        let mut height: u32 = 0;
+
+        for (col_idx, raw_val) in record.iter().enumerate() {
+            let val = raw_val.trim();
+            match col_kinds.get(col_idx).unwrap_or(&ColKind::Ignore) {
+                ColKind::Ignore => {}
+                ColKind::Source => row.source = PathBuf::from(raw_val),
+                ColKind::Area => row.area = parse_req_f64(val, "Area", row_num)?,
+                ColKind::Mean => row.measurement.mean = parse_req_f64(val, "Mean", row_num)?,
+                ColKind::Min => row.measurement.min = parse_req_f64(val, "Min", row_num)?,
+                ColKind::Max => row.measurement.max = parse_req_f64(val, "Max", row_num)?,
+                ColKind::Image => row.title = raw_val.to_owned(),
+                ColKind::X => {
+                    x0 = val.parse::<u32>().map_err(|err| {
+                        invalid_csv(format!("row {row_num}: invalid X '{val}': {err}"))
+                    })?;
+                }
+                ColKind::Y => {
+                    y0 = val.parse::<u32>().map_err(|err| {
+                        invalid_csv(format!("row {row_num}: invalid Y '{val}': {err}"))
+                    })?;
+                }
+                ColKind::Width => {
+                    width = val.parse::<u32>().map_err(|err| {
+                        invalid_csv(format!("row {row_num}: invalid Width '{val}': {err}"))
+                    })?;
+                }
+                ColKind::Height => {
+                    height = val.parse::<u32>().map_err(|err| {
+                        invalid_csv(format!("row {row_num}: invalid Height '{val}': {err}"))
+                    })?;
+                }
+                ColKind::Sum => row.measurement.sum = parse_req_f64(val, "Sum", row_num)?,
+                ColKind::Channel => {
+                    row.channel = val.parse::<usize>().map_err(|err| {
+                        invalid_csv(format!("row {row_num}: invalid Channel '{val}': {err}"))
+                    })?;
+                }
+                ColKind::Slice => {
+                    row.slice = val.parse::<usize>().map_err(|err| {
+                        invalid_csv(format!("row {row_num}: invalid Slice '{val}': {err}"))
+                    })?;
+                }
+                ColKind::Frame => {
+                    row.frame = val.parse::<usize>().map_err(|err| {
+                        invalid_csv(format!("row {row_num}: invalid Frame '{val}': {err}"))
+                    })?;
+                }
+                ColKind::Count => {
+                    row.measurement.count = val.parse::<u64>().map_err(|err| {
+                        invalid_csv(format!("row {row_num}: invalid Count '{val}': {err}"))
+                    })?;
+                }
+                ColKind::AreaUnit => row.area_unit = raw_val.to_owned(),
+                ColKind::StdDev => row.measurement.std_dev = parse_req_f64(val, "StdDev", row_num)?,
+                ColKind::Length => row.length = parse_opt_f64(val, "Length", row_num)?,
+                ColKind::Perimeter => row.perimeter = parse_opt_f64(val, "Perimeter", row_num)?,
+                ColKind::Circularity => {
+                    row.circularity = parse_opt_f64(val, "Circularity", row_num)?
+                }
+                ColKind::Ext(spec) => {
+                    (spec.set_opt)(&mut row, if spec.header == "Label" { raw_val } else { val })
+                        .map_err(|msg| invalid_csv(format!("row {row_num}: {msg}")))?;
+                }
+            }
+        }
+        let x1 = x0
+            .checked_add(width)
+            .ok_or_else(|| invalid_csv(format!("row {row_num}: X + Width overflows u32")))?;
+        let y1 = y0
+            .checked_add(height)
+            .ok_or_else(|| invalid_csv(format!("row {row_num}: Y + Height overflows u32")))?;
+        row.measurement.roi = RectRoi { x0, y0, x1, y1 };
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
 #[derive(Debug)]

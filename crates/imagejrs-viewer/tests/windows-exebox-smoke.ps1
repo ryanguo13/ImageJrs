@@ -4,7 +4,7 @@ param(
     [string]$R0Inputs = 'target/fiji-r0/inputs',
     [string]$R2Fixtures = 'target/fiji-r2/fixtures',
     [string]$Output = 'target/fiji-r3/exebox-smoke',
-    [ValidateSet('All', 'Wave2', 'Wave3', 'Stack', 'Perf')][string]$Suite = 'All'
+    [ValidateSet('All', 'Wave2', 'Wave3', 'Wave4', 'Stack', 'Perf')][string]$Suite = 'All'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -201,6 +201,7 @@ try {
 
     $runWave2 = $Suite -in @('All', 'Wave2')
     $runWave3 = $Suite -in @('All', 'Wave3')
+    $runWave4 = $Suite -in @('All', 'Wave4')
     $runStack = $Suite -in @('All', 'Stack')
     $runPerf = $Suite -in @('All', 'Perf')
 
@@ -495,6 +496,113 @@ try {
         }
 
         Write-Host "PASS Wave 3 Channels Tool, ColorMode, Split/Merge/Arrange/MakeComposite/StackToRGB, and Rgb16/Rgba8/Rgba16"
+    }
+
+    if ($runWave4) {
+        # 4A. Duplicate stack + save_tiff_stack + reopen + Z Project (Average/Sum/Min/StdDev/Median)
+        $cztPath = Join-Path $r2 'czt.tif'
+        $null = Send-Cmd "open $cztPath"
+        $null = Wait-Hwnd 'czt.tif'
+
+        $dupTitle = Send-Cmd 'duplicate title=czt-sub slices=1-2'
+        if ($dupTitle -ne 'czt-sub') { throw "Unexpected duplicate title '$dupTitle'" }
+        $null = Wait-Hwnd 'czt-sub'
+        $wave4StackTif = Join-Path $Output 'wave4-stack.tif'
+        if (Test-Path -LiteralPath $wave4StackTif) { Remove-Item -LiteralPath $wave4StackTif -Force }
+        $null = Send-Cmd "save_tiff_stack $wave4StackTif"
+        $savedState = Send-Cmd 'state'
+        if ($savedState -notmatch 'dirty=false;') { throw "Expected dirty=false after save_tiff_stack, got: $savedState" }
+        $null = Send-Cmd 'close'
+        $null = Send-Cmd 'activate czt.tif'
+        $null = Send-Cmd 'close'
+
+        $reopenedTitle = Send-Cmd "open $wave4StackTif"
+        if ($reopenedTitle -ne 'wave4-stack.tif') { throw "Unexpected reopened stack title '$reopenedTitle'" }
+        $null = Wait-Hwnd 'wave4-stack.tif'
+        $null = Send-Cmd 'channel 2'
+        $null = Send-Cmd 'slice 2'
+        $null = Send-Cmd 'frame 2'
+        $reopenedMeas = Send-Cmd 'measure'
+        if ($reopenedMeas -notmatch 'mean=111(;|$)') { throw "Expected C2/Z2/T2 mean=111 in reopened stack, got: $reopenedMeas" }
+
+        $null = Send-Cmd 'channel 1'
+        $null = Send-Cmd 'frame 1'
+        foreach ($proj in @(
+            @{ Mode = 'average'; Prefix = 'AVG'; Mean = '5' },
+            @{ Mode = 'sum';     Prefix = 'SUM'; Mean = '10' },
+            @{ Mode = 'min';     Prefix = 'MIN'; Mean = '0' },
+            @{ Mode = 'stddev';  Prefix = 'STD'; Mean = '7\.07106\d*' },
+            @{ Mode = 'median';  Prefix = 'MED'; Mean = '5' }
+        )) {
+            $pTitle = Send-Cmd "z_project $($proj.Mode) 1 2"
+            $expectedTitle = "$($proj.Prefix)_wave4-stack.tif"
+            if ($pTitle -ne $expectedTitle) { throw "Expected $expectedTitle, got '$pTitle'" }
+            $null = Wait-Hwnd $expectedTitle
+            $pMeas = Send-Cmd 'measure'
+            if ($pMeas -notmatch "mean=$($proj.Mean)(;|$)") {
+                throw "Expected $($proj.Mode) z_project mean=$($proj.Mean), got: $pMeas"
+            }
+            $null = Send-Cmd 'close'
+            $null = Send-Cmd 'activate wave4-stack.tif'
+        }
+        $null = Send-Cmd 'close'
+
+        # 4B. Math (Multiply/Divide), Edit (Invert/Fill/ClearOutside), and Multi-step Undo/Redo
+        $null = Send-Cmd 'new_image w4_edit gray8 16 16 10'
+        $null = Wait-Hwnd 'w4_edit'
+        $null = Send-Cmd 'math_op mul 3'
+        $null = Send-Cmd 'math_op div 2'
+        $null = Send-Cmd 'invert'
+        $null = Send-Cmd 'select_rect 4 4 12 12'
+        $null = Send-Cmd 'fill 200'
+        $mFill = Send-Cmd 'measure'
+        if ($mFill -notmatch 'mean=200(;|$)') { throw "Expected mean=200 after fill, got: $mFill" }
+        $null = Send-Cmd 'undo'
+        $mUndo1 = Send-Cmd 'measure'
+        if ($mUndo1 -notmatch 'mean=240(;|$)') { throw "Expected mean=240 after 1st undo, got: $mUndo1" }
+        $null = Send-Cmd 'undo'
+        $mUndo2 = Send-Cmd 'measure'
+        if ($mUndo2 -notmatch 'mean=15(;|$)') { throw "Expected mean=15 after 2nd undo, got: $mUndo2" }
+        $null = Send-Cmd 'redo'
+        $mRedo1 = Send-Cmd 'measure'
+        if ($mRedo1 -notmatch 'mean=240(;|$)') { throw "Expected mean=240 after 1st redo, got: $mRedo1" }
+        $null = Send-Cmd 'redo'
+        $mRedo2 = Send-Cmd 'measure'
+        if ($mRedo2 -notmatch 'mean=200(;|$)') { throw "Expected mean=200 after 2nd redo, got: $mRedo2" }
+        $null = Send-Cmd 'clear_outside 0'
+        $null = Send-Cmd 'deselect'
+        $mOutside = Send-Cmd 'measure'
+        if ($mOutside -notmatch 'mean=50(;|$)') { throw "Expected mean=50 after clear_outside, got: $mOutside" }
+        $null = Send-Cmd 'close'
+
+        # 4C. Auto Threshold + Binary Fill Holes + Analyze Particles (exclude_edges, add_to_manager, show=outlines)
+        $tpPath = Join-Path $r2 'two-particles.tif'
+        $null = Send-Cmd "open $tpPath"
+        $null = Wait-Hwnd 'two-particles.tif'
+        $threshAck = Send-Cmd 'auto_threshold default apply'
+        if ($threshAck -notmatch 'applied=true') { throw "Expected auto_threshold apply, got: $threshAck" }
+        $null = Send-Cmd 'binary_op fill_holes'
+        $apAck = Send-Cmd 'analyze_particles exclude_edges add_to_manager show=outlines'
+        if ($apAck -notmatch 'particles=2;' -or $apAck -notmatch 'active=Drawing of two-particles\.tif') {
+            throw "Unexpected analyze_particles result: $apAck"
+        }
+        $null = Wait-Hwnd 'Drawing of two-particles.tif'
+        $outCap = Capture-Viewport 'active'
+        if ($outCap.Gray -le 0) { throw "Analyze Particles Outlines window rendered no pixels: $($outCap | ConvertTo-Json -Compress)" }
+        $w4Csv = Join-Path $Output 'wave4-particles.csv'
+        $null = Send-Cmd "export_results $w4Csv"
+        $w4Rows = @(Import-Csv -LiteralPath $w4Csv)
+        $lastTwo = $w4Rows[-2..-1]
+        if ([double]$lastTwo[0].Perimeter -le 0 -or [double]$lastTwo[0].Circularity -le 0 -or
+            [double]$lastTwo[1].Perimeter -le 0 -or [double]$lastTwo[1].Circularity -le 0) {
+            throw "Expected non-zero Perimeter and Circularity in exported Results CSV: $($lastTwo | ConvertTo-Json -Compress)"
+        }
+        Save-CompositePng @('root', 'active', 'results', 'roi_manager') (Join-Path $Output '05-wave4-particles-outlines.png')
+        $null = Send-Cmd 'close'
+        $null = Send-Cmd 'activate two-particles.tif'
+        $null = Send-Cmd 'close'
+
+        Write-Host "PASS Wave 4 save_tiff_stack, Z Project (Avg/Sum/Min/SD/Med), Duplicate stack, Undo/Redo, Auto Threshold, Binary FillHoles, and Analyze Particles"
     }
 
     if ($runStack -or $runPerf) {

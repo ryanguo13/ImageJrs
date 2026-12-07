@@ -1475,6 +1475,7 @@ dependencies = [
  "eframe",
  "imagejrs-core",
  "imagejrs-document",
+ "imagejrs-extensions",
  "rfd",
 ]
 

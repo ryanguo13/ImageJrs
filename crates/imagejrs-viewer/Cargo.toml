@@ -3,6 +3,7 @@ name = "imagejrs-viewer"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
+license.workspace = true
 
 [dependencies]
 eframe = { version = "0.37.0", default-features = false, features = [
@@ -15,4 +16,5 @@ eframe = { version = "0.37.0", default-features = false, features = [
 ] }
 imagejrs-core = { path = "../imagejrs-core" }
 imagejrs-document = { path = "../imagejrs-document" }
+imagejrs-extensions = { path = "../imagejrs-extensions" }
 rfd = "0.17.2"

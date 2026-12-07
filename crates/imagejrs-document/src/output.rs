@@ -22,6 +22,31 @@ pub(super) fn replace_protecting<'a>(
     sources: impl IntoIterator<Item = &'a Path>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<(), DocumentError> {
+    stage_and_persist(
+        destination,
+        |resolved_destination| {
+            for source in sources {
+                protect_source(source, resolved_destination)?;
+            }
+            Ok(())
+        },
+        write,
+    )
+}
+
+/// Atomically write and persist to `destination`, intentionally overwriting an existing regular file.
+pub(super) fn write_atomic_overwrite(
+    destination: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), DocumentError> {
+    stage_and_persist(destination, ensure_regular_or_missing, write)
+}
+
+fn stage_and_persist(
+    destination: &Path,
+    check_destination: impl FnOnce(&Path) -> Result<(), DocumentError>,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), DocumentError> {
     let destination = absolute_path(destination)?;
     let parent = destination
         .parent()
@@ -32,26 +57,28 @@ pub(super) fn replace_protecting<'a>(
     write(staged.as_file_mut())
         .and_then(|()| staged.as_file().sync_all())
         .map_err(|error| io_error("write temporary output for", &destination, error))?;
-    for source in sources {
-        protect_source(source, &destination)?;
-    }
+    check_destination(&destination)?;
     staged
         .persist(&destination)
         .map_err(|error| io_error("replace", &destination, error.error))?;
     Ok(())
 }
 
+fn ensure_regular_or_missing(destination: &Path) -> Result<(), DocumentError> {
+    match fs::metadata(destination) {
+        Ok(metadata) if !metadata.is_file() => {
+            Err(invalid_path(destination, "expected a regular output file"))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error("check output path", destination, error)),
+    }
+}
+
 fn protect_source(source: &Path, destination: &Path) -> Result<(), DocumentError> {
     let source_handle =
         Handle::from_path(source).map_err(|error| io_error("check source TIFF", source, error))?;
-    match fs::metadata(destination) {
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(invalid_path(destination, "expected a regular output file"));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(io_error("check output path", destination, error)),
-    }
+    ensure_regular_or_missing(destination)?;
     match Handle::from_path(destination) {
         Ok(destination_handle) if destination_handle == source_handle => {
             Err(DocumentError::SourceDestination(destination.to_owned()))

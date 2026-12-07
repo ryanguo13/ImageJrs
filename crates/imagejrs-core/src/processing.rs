@@ -1,4 +1,4 @@
-use crate::{ImageError, Plane, RectRoi, Samples, Selection};
+use crate::{Calibration, ImageError, Plane, Point, RectRoi, Samples, Selection};
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -12,11 +12,21 @@ pub enum Operation {
     To16 { black: f64, white: f64 },
     To32,
     Add(f64),
+    Multiply(f64),
+    Divide(f64),
+    Invert,
+    Fill(f64),
+    Clear(f64),
+    ClearOutside(f64),
     Gaussian(f64),
     Median(f64),
     Mask { low: f64, high: f64 },
     Erode,
     Dilate,
+    Open,
+    Close,
+    FillHoles,
+    Outline,
 }
 
 impl Plane {
@@ -97,6 +107,14 @@ impl Plane {
             Operation::Erode | Operation::Dilate => {
                 self.morphology(operation == Operation::Dilate, selection)
             }
+            Operation::Open => self
+                .morphology(false, selection)?
+                .morphology(true, selection),
+            Operation::Close => self
+                .morphology(true, selection)?
+                .morphology(false, selection),
+            Operation::FillHoles => self.fill_holes(selection),
+            Operation::Outline => self.outline(selection),
             Operation::Add(constant) if constant.is_finite() => {
                 let delta = match self.samples {
                     Samples::Gray32(_) => constant,
@@ -106,6 +124,36 @@ impl Plane {
                     for (value, &source) in output.iter_mut().zip(input) {
                         *value = source + delta;
                     }
+                })
+            }
+            Operation::Multiply(factor) if factor.is_finite() => {
+                self.map_components(selection, |input, output| {
+                    for (value, &source) in output.iter_mut().zip(input) {
+                        *value = source * factor;
+                    }
+                })
+            }
+            Operation::Divide(divisor) if divisor.is_finite() => {
+                if divisor == 0.0 && !matches!(self.samples, Samples::Gray32(_)) {
+                    return Ok(self.clone());
+                }
+                self.map_components(selection, |input, output| {
+                    for (value, &source) in output.iter_mut().zip(input) {
+                        *value = source / divisor;
+                    }
+                })
+            }
+            Operation::Invert => self.invert(selection),
+            Operation::Fill(fill) | Operation::Clear(fill) if fill.is_finite() => self
+                .map_components(selection, |_, output| {
+                    output.fill(fill);
+                }),
+            Operation::ClearOutside(fill) if fill.is_finite() => {
+                let Some(sel) = selection else {
+                    return Ok(self.clone());
+                };
+                self.map_components_masked(Some(sel), false, |_, output| {
+                    output.fill(fill);
                 })
             }
             Operation::Gaussian(sigma) if sigma.is_finite() && (0.1..=64.0).contains(&sigma) => {
@@ -235,11 +283,20 @@ impl Plane {
         selection: Option<&Selection>,
         transform: impl Fn(&[f64], &mut [f64]),
     ) -> Result<Plane, ImageError> {
+        self.map_components_masked(selection, true, transform)
+    }
+
+    fn map_components_masked(
+        &self,
+        selection: Option<&Selection>,
+        apply_inside: bool,
+        transform: impl Fn(&[f64], &mut [f64]),
+    ) -> Result<Plane, ImageError> {
         let map = |input: Vec<f64>| {
             let mut output = vec![0.0; input.len()];
             transform(&input, &mut output);
             for (index, value) in output.iter_mut().enumerate() {
-                if !selected(selection, self.width, index) {
+                if selected(selection, self.width, index) != apply_inside {
                     *value = input[index];
                 }
             }
@@ -296,6 +353,59 @@ impl Plane {
         Ok(self.with_samples(samples))
     }
 
+    fn invert(&self, selection: Option<&Selection>) -> Result<Plane, ImageError> {
+        match &self.samples {
+            Samples::Gray8(_) | Samples::Rgb8(_) | Samples::Rgba8(_) => {
+                self.map_components(selection, |input, output| {
+                    for (value, &source) in output.iter_mut().zip(input) {
+                        *value = 255.0 - source;
+                    }
+                })
+            }
+            Samples::Gray16(_) | Samples::Rgb16(_) | Samples::Rgba16(_) => {
+                self.map_components(selection, |input, output| {
+                    for (value, &source) in output.iter_mut().zip(input) {
+                        *value = 65535.0 - source;
+                    }
+                })
+            }
+            Samples::Gray32(values) => {
+                let mut min = f64::INFINITY;
+                let mut max = f64::NEG_INFINITY;
+                let mut has_finite = false;
+                let mut has_non_nan = false;
+                for (index, &raw) in values.iter().enumerate() {
+                    if !selected(selection, self.width, index) || raw.is_nan() {
+                        continue;
+                    }
+                    if raw.is_finite() {
+                        has_finite = true;
+                    }
+                    let v = f64::from(raw);
+                    if !has_non_nan {
+                        min = v;
+                        max = v;
+                        has_non_nan = true;
+                    } else {
+                        min = min.min(v);
+                        max = max.max(v);
+                    }
+                }
+                if !has_finite {
+                    return Ok(self.clone());
+                }
+                let sum = min + max;
+                let mut out = values.clone();
+                for (index, value) in out.iter_mut().enumerate() {
+                    if selected(selection, self.width, index) {
+                        *value = (sum - f64::from(*value)) as f32;
+                    }
+                }
+                Ok(self.with_samples(Samples::Gray32(out)))
+            }
+        }
+    }
+
     fn morphology(&self, dilate: bool, selection: Option<&Selection>) -> Result<Plane, ImageError> {
         let input = self.binary()?;
         let width = self.width as usize;
@@ -322,6 +432,41 @@ impl Plane {
         Ok(self.with_samples(Samples::Gray8(output)))
     }
 
+    fn fill_holes(&self, selection: Option<&Selection>) -> Result<Plane, ImageError> {
+        let input = self.binary()?;
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let exterior = flood_fill_exterior(width, height, |idx| input[idx] == 0);
+        let mut output = input.to_vec();
+        for (index, pixel) in output.iter_mut().enumerate() {
+            if input[index] == 0 && !exterior[index] && selected(selection, self.width, index) {
+                *pixel = 255;
+            }
+        }
+        Ok(self.with_samples(Samples::Gray8(output)))
+    }
+
+    fn outline(&self, selection: Option<&Selection>) -> Result<Plane, ImageError> {
+        let input = self.binary()?;
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let mut output = input.to_vec();
+        if width > 2 && height > 2 {
+            for y in 1..height - 1 {
+                for x in 1..width - 1 {
+                    let index = y * width + x;
+                    if !selected(selection, self.width, index) {
+                        continue;
+                    }
+                    let is_edge = input[index] == 0
+                        && neighborhood(x, y, width, height, 1).any(|n| input[n] == 255);
+                    output[index] = if is_edge { 255 } else { 0 };
+                }
+            }
+        }
+        Ok(self.with_samples(Samples::Gray8(output)))
+    }
+
     fn binary(&self) -> Result<&[u8], ImageError> {
         match &self.samples {
             Samples::Gray8(values) if values.iter().all(|&value| matches!(value, 0 | 255)) => {
@@ -331,20 +476,22 @@ impl Plane {
         }
     }
 
-    pub fn particles(&self, selection: Option<&Selection>) -> Result<Vec<Particle>, ImageError> {
+    fn collect_components(
+        &self,
+        selection: Option<&Selection>,
+    ) -> Result<Vec<Component>, ImageError> {
         let pixels = self.binary()?;
         let mut visited = vec![false; pixels.len()];
         let mut queue = VecDeque::new();
-        let mut particles = Vec::new();
+        let mut components = Vec::new();
         let width = self.width as usize;
-        let height = self.height as usize;
         for start in 0..pixels.len() {
             if visited[start] || pixels[start] == 0 || !selected(selection, self.width, start) {
                 continue;
             }
             queue.push_back(start);
             visited[start] = true;
-            let mut count = 0;
+            let mut component_pixels = Vec::new();
             let mut bounds = RectRoi {
                 x0: self.width,
                 y0: self.height,
@@ -352,13 +499,13 @@ impl Plane {
                 y1: 0,
             };
             while let Some(index) = queue.pop_front() {
-                count += 1;
+                component_pixels.push(index);
                 let (x, y) = (index % width, index / width);
                 bounds.x0 = bounds.x0.min(x as u32);
                 bounds.y0 = bounds.y0.min(y as u32);
                 bounds.x1 = bounds.x1.max(x as u32 + 1);
                 bounds.y1 = bounds.y1.max(y as u32 + 1);
-                for neighbor in neighborhood(x, y, width, height, 1) {
+                for neighbor in neighborhood(x, y, width, self.height as usize, 1) {
                     if !visited[neighbor]
                         && pixels[neighbor] == 255
                         && selected(selection, self.width, neighbor)
@@ -368,9 +515,149 @@ impl Plane {
                     }
                 }
             }
-            particles.push(Particle { count, bounds });
+            components.push(Component {
+                bounds,
+                pixels: component_pixels,
+            });
         }
-        Ok(particles)
+        Ok(components)
+    }
+
+    pub fn particles(&self, selection: Option<&Selection>) -> Result<Vec<Particle>, ImageError> {
+        Ok(self
+            .collect_components(selection)?
+            .into_iter()
+            .map(|c| Particle {
+                count: c.pixels.len() as u64,
+                bounds: c.bounds,
+            })
+            .collect())
+    }
+
+    pub fn analyze_particles(
+        &self,
+        selection: Option<&Selection>,
+        calibration: Option<&Calibration>,
+        options: &ParticleOptions,
+        output: ParticleOutput,
+    ) -> Result<(Vec<DetailedParticle>, Option<Plane>), ImageError> {
+        let components = self.collect_components(selection)?;
+        let (px_w, px_h) = calibration.map_or((1.0, 1.0), Calibration::pixel_size);
+        let pixel_area = px_w * px_h;
+        let width = self.width as usize;
+        let mut out_pixels = match output {
+            ParticleOutput::None => None,
+            ParticleOutput::Masks | ParticleOutput::Outlines => {
+                Some(vec![0u8; width * self.height as usize])
+            }
+        };
+        let mut results = Vec::new();
+
+        for comp in components {
+            let b = comp.bounds;
+            if options.exclude_edges
+                && (b.x0 == 0 || b.y0 == 0 || b.x1 == self.width || b.y1 == self.height)
+            {
+                continue;
+            }
+            let bw = (b.x1 - b.x0) as usize;
+            let bh = (b.y1 - b.y0) as usize;
+            let gw = bw + 2;
+            let gh = bh + 2;
+            let mut local = vec![false; gw * gh];
+            for &idx in &comp.pixels {
+                let lx = (idx % width) - b.x0 as usize + 1;
+                let ly = (idx / width) - b.y0 as usize + 1;
+                local[ly * gw + lx] = true;
+            }
+
+            let (dirs, vertices) = trace_outer_boundary(&local, gw, gh, b.x0, b.y0);
+            let perimeter = traced_perimeter(&dirs, px_w, px_h);
+
+            if options.include_holes {
+                let exterior = flood_fill_exterior(gw, gh, |idx| !local[idx]);
+                for ly in 1..=bh {
+                    for lx in 1..=bw {
+                        let idx = ly * gw + lx;
+                        if !exterior[idx] {
+                            local[idx] = true;
+                        }
+                    }
+                }
+            }
+
+            let mut count = 0u64;
+            let mut sum_x = 0.0;
+            let mut sum_y = 0.0;
+            for ly in 1..=bh {
+                for lx in 1..=bw {
+                    if local[ly * gw + lx] {
+                        count += 1;
+                        sum_x += f64::from(b.x0) + (lx as f64 - 0.5);
+                        sum_y += f64::from(b.y0) + (ly as f64 - 0.5);
+                    }
+                }
+            }
+
+            let area = count as f64 * pixel_area;
+            let circularity = if perimeter > 0.0 {
+                (4.0 * std::f64::consts::PI * area / (perimeter * perimeter)).min(1.0)
+            } else {
+                0.0
+            };
+
+            if !(options.min_area..=options.max_area).contains(&area)
+                || !(options.min_circularity..=options.max_circularity).contains(&circularity)
+            {
+                continue;
+            }
+
+            let centroid = [(sum_x / count as f64) * px_w, (sum_y / count as f64) * px_h];
+            let particle_selection = if vertices.len() >= 3 {
+                Selection::Polygon(vertices)
+            } else {
+                Selection::Rectangle(b)
+            };
+
+            if let Some(buf) = out_pixels.as_mut() {
+                for ly in 1..=bh {
+                    for lx in 1..=bw {
+                        let lidx = ly * gw + lx;
+                        if !local[lidx] {
+                            continue;
+                        }
+                        let draw = match output {
+                            ParticleOutput::Masks => true,
+                            ParticleOutput::Outlines => {
+                                !local[lidx - 1]
+                                    || !local[lidx + 1]
+                                    || !local[lidx - gw]
+                                    || !local[lidx + gw]
+                            }
+                            ParticleOutput::None => false,
+                        };
+                        if draw {
+                            let gx = b.x0 as usize + lx - 1;
+                            let gy = b.y0 as usize + ly - 1;
+                            buf[gy * width + gx] = 255;
+                        }
+                    }
+                }
+            }
+
+            results.push(DetailedParticle {
+                count,
+                area,
+                bounds: b,
+                centroid,
+                perimeter,
+                circularity,
+                selection: particle_selection,
+            });
+        }
+
+        let plane = out_pixels.map(|pixels| self.with_samples(Samples::Gray8(pixels)));
+        Ok((results, plane))
     }
 }
 
@@ -378,6 +665,185 @@ impl Plane {
 pub struct Particle {
     pub count: u64,
     pub bounds: RectRoi,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParticleOptions {
+    pub min_area: f64,
+    pub max_area: f64,
+    pub min_circularity: f64,
+    pub max_circularity: f64,
+    pub exclude_edges: bool,
+    pub include_holes: bool,
+}
+
+impl Default for ParticleOptions {
+    fn default() -> Self {
+        Self {
+            min_area: 0.0,
+            max_area: f64::INFINITY,
+            min_circularity: 0.0,
+            max_circularity: 1.0,
+            exclude_edges: false,
+            include_holes: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailedParticle {
+    pub count: u64,
+    pub area: f64,
+    pub bounds: RectRoi,
+    pub centroid: [f64; 2],
+    pub perimeter: f64,
+    pub circularity: f64,
+    pub selection: Selection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParticleOutput {
+    None,
+    Masks,
+    Outlines,
+}
+
+struct Component {
+    bounds: RectRoi,
+    pixels: Vec<usize>,
+}
+
+pub(crate) fn flood_fill_exterior(
+    width: usize,
+    height: usize,
+    is_passable: impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    let mut visited = vec![false; width * height];
+    let mut queue = VecDeque::new();
+    for y in 0..height {
+        for x in 0..width {
+            if x != 0 && y != 0 && x + 1 != width && y + 1 != height {
+                continue;
+            }
+            let idx = y * width + x;
+            if !visited[idx] && is_passable(idx) {
+                visited[idx] = true;
+                queue.push_back(idx);
+            }
+        }
+    }
+    while let Some(idx) = queue.pop_front() {
+        let x = idx % width;
+        let y = idx / width;
+        let neighbors = [
+            (x > 0).then(|| idx - 1),
+            (x + 1 < width).then(|| idx + 1),
+            (y > 0).then(|| idx - width),
+            (y + 1 < height).then(|| idx + width),
+        ];
+        for neighbor in neighbors.into_iter().flatten() {
+            if !visited[neighbor] && is_passable(neighbor) {
+                visited[neighbor] = true;
+                queue.push_back(neighbor);
+            }
+        }
+    }
+    visited
+}
+
+pub(crate) fn trace_outer_boundary(
+    local: &[bool],
+    gw: usize,
+    gh: usize,
+    bx0: u32,
+    by0: u32,
+) -> (Vec<u8>, Vec<Point>) {
+    let mut start = None;
+    'outer: for ly in 1..gh - 1 {
+        for lx in 1..gw - 1 {
+            if local[ly * gw + lx] {
+                start = Some((lx, ly));
+                break 'outer;
+            }
+        }
+    }
+    let Some((sx, sy)) = start else {
+        return (Vec::new(), Vec::new());
+    };
+
+    const DELTA: [(isize, isize); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+    let mut vx = sx;
+    let mut vy = sy;
+    let mut dir = 0u8;
+    let mut dirs = Vec::new();
+    let mut vertices = vec![[bx0 + vx as u32 - 1, by0 + vy as u32 - 1]];
+
+    let sample = |px: isize, py: isize| -> bool {
+        if px < 0 || py < 0 || px >= gw as isize || py >= gh as isize {
+            false
+        } else {
+            local[py as usize * gw + px as usize]
+        }
+    };
+
+    loop {
+        dirs.push(dir);
+        let (dx, dy) = DELTA[dir as usize];
+        vx = (vx as isize + dx) as usize;
+        vy = (vy as isize + dy) as usize;
+
+        let (vxi, vyi) = (vx as isize, vy as isize);
+        let (fl, fr) = match dir {
+            0 => (sample(vxi, vyi - 1), sample(vxi, vyi)),
+            1 => (sample(vxi, vyi), sample(vxi - 1, vyi)),
+            2 => (sample(vxi - 1, vyi), sample(vxi - 1, vyi - 1)),
+            _ => (sample(vxi - 1, vyi - 1), sample(vxi, vyi - 1)),
+        };
+        let next_dir = if fl {
+            (dir + 3) % 4
+        } else if fr {
+            dir
+        } else {
+            (dir + 1) % 4
+        };
+
+        if vx == sx && vy == sy && next_dir == 0 {
+            break;
+        }
+        if next_dir != dir {
+            vertices.push([bx0 + vx as u32 - 1, by0 + vy as u32 - 1]);
+        }
+        dir = next_dir;
+    }
+
+    (dirs, vertices)
+}
+
+pub(crate) fn traced_perimeter(dirs: &[u8], px_w: f64, px_h: f64) -> f64 {
+    let n = dirs.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let start = (0..n)
+        .find(|&i| dirs[(i + n - 1) % n] == dirs[i])
+        .unwrap_or(0);
+    let diag = px_w.hypot(px_h);
+    let mut total = 0.0;
+    let mut i = 0;
+    while i < n {
+        let d0 = dirs[(start + i) % n];
+        if i + 1 < n {
+            let d1 = dirs[(start + i + 1) % n];
+            if (d0 % 2) != (d1 % 2) {
+                total += diag;
+                i += 2;
+                continue;
+            }
+        }
+        total += if d0 % 2 == 0 { px_w } else { px_h };
+        i += 1;
+    }
+    total
 }
 
 fn map_rgb_components<T: Copy>(
@@ -695,5 +1161,519 @@ mod tests {
         for (s, p) in serial_med.iter().zip(&parallel_med) {
             assert_eq!(s.to_bits(), p.to_bits());
         }
+    }
+
+    fn gray8_plane(width: u32, height: u32, pixels: Vec<u8>) -> Plane {
+        Plane::from_samples(width, height, Samples::Gray8(pixels)).unwrap()
+    }
+
+    fn assert_f32_slice_eq(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        for (idx, (a, e)) in actual.iter().zip(expected).enumerate() {
+            if e.is_nan() {
+                assert!(a.is_nan(), "index {idx}: expected NaN, got {a}");
+            } else {
+                assert_eq!(a, e, "index {idx}: expected {e}, got {a}");
+            }
+        }
+    }
+
+    #[test]
+    fn math_operations_match_fiji_reference_and_preserve_alpha() {
+        let u8_in = gray8_plane(4, 2, vec![0, 1, 100, 127, 170, 200, 254, 255]);
+        assert_eq!(
+            u8_in
+                .process(Operation::Multiply(1.5), None)
+                .unwrap()
+                .samples(),
+            &Samples::Gray8(vec![0, 2, 150, 191, 255, 255, 255, 255])
+        );
+        assert_eq!(
+            u8_in
+                .process(Operation::Multiply(2.0), None)
+                .unwrap()
+                .samples(),
+            &Samples::Gray8(vec![0, 2, 200, 254, 255, 255, 255, 255])
+        );
+        assert_eq!(
+            u8_in
+                .process(Operation::Divide(2.0), None)
+                .unwrap()
+                .samples(),
+            &Samples::Gray8(vec![0, 1, 50, 64, 85, 100, 127, 128])
+        );
+        assert_eq!(
+            u8_in
+                .process(Operation::Divide(0.0), None)
+                .unwrap()
+                .samples(),
+            &Samples::Gray8(vec![0, 1, 100, 127, 170, 200, 254, 255])
+        );
+        assert_eq!(
+            u8_in.process(Operation::Invert, None).unwrap().samples(),
+            &Samples::Gray8(vec![255, 254, 155, 128, 85, 55, 1, 0])
+        );
+
+        let u16_in = Plane::from_samples(
+            4,
+            2,
+            Samples::Gray16(vec![0, 1, 200, 255, 32768, 45000, 60000, 65535]),
+        )
+        .unwrap();
+        assert_eq!(
+            u16_in
+                .process(Operation::Multiply(1.5), None)
+                .unwrap()
+                .samples(),
+            &Samples::Gray16(vec![0, 2, 300, 383, 49152, 65535, 65535, 65535])
+        );
+        assert_eq!(
+            u16_in
+                .process(Operation::Multiply(2.0), None)
+                .unwrap()
+                .samples(),
+            &Samples::Gray16(vec![0, 2, 400, 510, 65535, 65535, 65535, 65535])
+        );
+        assert_eq!(
+            u16_in
+                .process(Operation::Divide(2.0), None)
+                .unwrap()
+                .samples(),
+            &Samples::Gray16(vec![0, 1, 100, 128, 16384, 22500, 30000, 32768])
+        );
+        assert_eq!(
+            u16_in
+                .process(Operation::Divide(0.0), None)
+                .unwrap()
+                .samples(),
+            &Samples::Gray16(vec![0, 1, 200, 255, 32768, 45000, 60000, 65535])
+        );
+        assert_eq!(
+            u16_in.process(Operation::Invert, None).unwrap().samples(),
+            &Samples::Gray16(vec![65535, 65534, 65335, 65280, 32767, 20535, 5535, 0])
+        );
+
+        let f32_nonfinite = Plane::from_samples(
+            4,
+            2,
+            Samples::Gray32(vec![
+                -1.5,
+                0.0,
+                0.25,
+                200.0,
+                255.0,
+                60000.0,
+                f32::NAN,
+                f32::INFINITY,
+            ]),
+        )
+        .unwrap();
+        let Samples::Gray32(mul15) = f32_nonfinite
+            .process(Operation::Multiply(1.5), None)
+            .unwrap()
+            .samples
+        else {
+            unreachable!();
+        };
+        assert_f32_slice_eq(
+            &mul15,
+            &[
+                -2.25,
+                0.0,
+                0.375,
+                300.0,
+                382.5,
+                90000.0,
+                f32::NAN,
+                f32::INFINITY,
+            ],
+        );
+        let Samples::Gray32(div0) = f32_nonfinite
+            .process(Operation::Divide(0.0), None)
+            .unwrap()
+            .samples
+        else {
+            unreachable!();
+        };
+        assert_f32_slice_eq(
+            &div0,
+            &[
+                f32::NEG_INFINITY,
+                f32::NAN,
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NAN,
+                f32::INFINITY,
+            ],
+        );
+        let Samples::Gray32(inv_nf) = f32_nonfinite
+            .process(Operation::Invert, None)
+            .unwrap()
+            .samples
+        else {
+            unreachable!();
+        };
+        assert_f32_slice_eq(
+            &inv_nf,
+            &[
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NAN,
+                f32::NAN,
+            ],
+        );
+
+        let f32_finite = Plane::from_samples(
+            4,
+            2,
+            Samples::Gray32(vec![-1.5, 0.0, 0.25, 200.0, 255.0, 60000.0, -7.0, 1.0]),
+        )
+        .unwrap();
+        let Samples::Gray32(inv_fin) = f32_finite.process(Operation::Invert, None).unwrap().samples
+        else {
+            unreachable!();
+        };
+        assert_f32_slice_eq(
+            &inv_fin,
+            &[
+                59994.5, 59993.0, 59992.75, 59793.0, 59738.0, -7.0, 60000.0, 59992.0,
+            ],
+        );
+
+        let all_nonfinite =
+            Plane::from_samples(2, 1, Samples::Gray32(vec![f32::NAN, f32::INFINITY])).unwrap();
+        let Samples::Gray32(inv_all_nf) = all_nonfinite
+            .process(Operation::Invert, None)
+            .unwrap()
+            .samples
+        else {
+            unreachable!();
+        };
+        assert_f32_slice_eq(&inv_all_nf, &[f32::NAN, f32::INFINITY]);
+
+        let rgba8 = Plane::from_samples(
+            2,
+            1,
+            Samples::Rgba8(vec![10, 100, 200, 42, 50, 127, 255, 99]),
+        )
+        .unwrap();
+        assert_eq!(
+            rgba8
+                .process(Operation::Multiply(1.5), None)
+                .unwrap()
+                .samples(),
+            &Samples::Rgba8(vec![15, 150, 255, 42, 75, 191, 255, 99])
+        );
+        assert_eq!(
+            rgba8.process(Operation::Invert, None).unwrap().samples(),
+            &Samples::Rgba8(vec![245, 155, 55, 42, 205, 128, 0, 99])
+        );
+        let sel = Selection::Rectangle(RectRoi {
+            x0: 0,
+            y0: 0,
+            x1: 1,
+            y1: 1,
+        });
+        assert_eq!(
+            rgba8
+                .process(Operation::Fill(77.0), Some(&sel))
+                .unwrap()
+                .samples(),
+            &Samples::Rgba8(vec![77, 77, 77, 42, 50, 127, 255, 99])
+        );
+        assert_eq!(
+            rgba8
+                .process(Operation::Clear(0.0), Some(&sel))
+                .unwrap()
+                .samples(),
+            &Samples::Rgba8(vec![0, 0, 0, 42, 50, 127, 255, 99])
+        );
+        assert_eq!(
+            rgba8
+                .process(Operation::ClearOutside(255.0), Some(&sel))
+                .unwrap()
+                .samples(),
+            &Samples::Rgba8(vec![10, 100, 200, 42, 255, 255, 255, 99])
+        );
+        assert_eq!(
+            rgba8
+                .process(Operation::ClearOutside(0.0), None)
+                .unwrap()
+                .samples(),
+            rgba8.samples()
+        );
+
+        let rgba16 = Plane::from_samples(
+            2,
+            1,
+            Samples::Rgba16(vec![100, 32768, 60000, 1234, 1, 2, 3, 5678]),
+        )
+        .unwrap();
+        assert_eq!(
+            rgba16
+                .process(Operation::Divide(2.0), None)
+                .unwrap()
+                .samples(),
+            &Samples::Rgba16(vec![50, 16384, 30000, 1234, 1, 1, 2, 5678])
+        );
+        assert_eq!(
+            rgba16.process(Operation::Invert, None).unwrap().samples(),
+            &Samples::Rgba16(vec![65435, 32767, 5535, 1234, 65534, 65533, 65532, 5678])
+        );
+    }
+
+    #[test]
+    fn binary_operations_match_fiji_reference_12x10() {
+        #[rustfmt::skip]
+        let input: Vec<u8> = vec![
+            255, 255, 255,   0,   0,   0,   0,   0,   0,   0,   0, 0,
+            255, 255, 255,   0, 255, 255, 255, 255, 255,   0, 255, 0,
+            255, 255, 255,   0, 255,   0,   0,   0, 255,   0,   0, 0,
+              0,   0,   0,   0, 255,   0,   0,   0, 255,   0,   0, 0,
+              0,   0,   0,   0, 255,   0,   0,   0, 255,   0,   0, 0,
+              0,   0,   0,   0, 255, 255, 255, 255, 255,   0,   0, 0,
+              0, 255, 255,   0, 255, 255,   0,   0, 255, 255, 255, 0,
+              0, 255, 255, 255, 255, 255,   0,   0, 255, 255, 255, 0,
+              0,   0,   0,   0,   0,   0,   0,   0, 255, 255, 255, 0,
+              0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 0,
+        ];
+        #[rustfmt::skip]
+        let expected_open: Vec<u8> = vec![
+            255, 255, 255, 0, 0, 0, 0, 0,   0,   0,   0, 0,
+            255, 255, 255, 0, 0, 0, 0, 0,   0,   0,   0, 0,
+            255, 255, 255, 0, 0, 0, 0, 0,   0,   0,   0, 0,
+              0,   0,   0, 0, 0, 0, 0, 0,   0,   0,   0, 0,
+              0,   0,   0, 0, 0, 0, 0, 0,   0,   0,   0, 0,
+              0,   0,   0, 0, 0, 0, 0, 0,   0,   0,   0, 0,
+              0,   0,   0, 0, 0, 0, 0, 0, 255, 255, 255, 0,
+              0,   0,   0, 0, 0, 0, 0, 0, 255, 255, 255, 0,
+              0,   0,   0, 0, 0, 0, 0, 0, 255, 255, 255, 0,
+              0,   0,   0, 0, 0, 0, 0, 0,   0,   0,   0, 0,
+        ];
+        #[rustfmt::skip]
+        let expected_close: Vec<u8> = vec![
+            0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 0,
+            0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0,
+            0, 255, 255, 255, 255,   0,   0,   0, 255,   0,   0, 0,
+            0,   0,   0,   0, 255,   0,   0,   0, 255,   0,   0, 0,
+            0,   0,   0,   0, 255,   0,   0,   0, 255,   0,   0, 0,
+            0,   0,   0,   0, 255, 255, 255, 255, 255,   0,   0, 0,
+            0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0,
+            0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0,
+            0,   0,   0,   0,   0,   0,   0,   0, 255, 255, 255, 0,
+            0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 0,
+        ];
+        #[rustfmt::skip]
+        let expected_fill_holes: Vec<u8> = vec![
+            255, 255, 255,   0,   0,   0,   0,   0,   0,   0,   0, 0,
+            255, 255, 255,   0, 255, 255, 255, 255, 255,   0, 255, 0,
+            255, 255, 255,   0, 255, 255, 255, 255, 255,   0,   0, 0,
+              0,   0,   0,   0, 255, 255, 255, 255, 255,   0,   0, 0,
+              0,   0,   0,   0, 255, 255, 255, 255, 255,   0,   0, 0,
+              0,   0,   0,   0, 255, 255, 255, 255, 255,   0,   0, 0,
+              0, 255, 255,   0, 255, 255,   0,   0, 255, 255, 255, 0,
+              0, 255, 255, 255, 255, 255,   0,   0, 255, 255, 255, 0,
+              0,   0,   0,   0,   0,   0,   0,   0, 255, 255, 255, 0,
+              0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 0,
+        ];
+        #[rustfmt::skip]
+        let expected_outline: Vec<u8> = vec![
+            255, 255, 255,   0,   0,   0,   0,   0, 0,   0,   0, 0,
+            255,   0,   0, 255,   0,   0,   0,   0, 0, 255,   0, 0,
+            255,   0,   0, 255,   0, 255, 255, 255, 0, 255, 255, 0,
+              0, 255, 255, 255,   0, 255,   0, 255, 0, 255,   0, 0,
+              0,   0,   0, 255,   0, 255, 255, 255, 0, 255,   0, 0,
+              0, 255, 255, 255,   0,   0,   0,   0, 0, 255, 255, 0,
+              0,   0,   0, 255,   0,   0, 255, 255, 0,   0,   0, 0,
+              0,   0,   0,   0,   0,   0, 255, 255, 0,   0,   0, 0,
+              0, 255, 255, 255, 255, 255, 255, 255, 0,   0,   0, 0,
+              0,   0,   0,   0,   0,   0,   0,   0, 0,   0,   0, 0,
+        ];
+
+        let plane = gray8_plane(12, 10, input);
+        assert_eq!(
+            plane.process(Operation::Open, None).unwrap().samples(),
+            &Samples::Gray8(expected_open)
+        );
+        assert_eq!(
+            plane.process(Operation::Close, None).unwrap().samples(),
+            &Samples::Gray8(expected_close)
+        );
+        assert_eq!(
+            plane.process(Operation::FillHoles, None).unwrap().samples(),
+            &Samples::Gray8(expected_fill_holes)
+        );
+        assert_eq!(
+            plane.process(Operation::Outline, None).unwrap().samples(),
+            &Samples::Gray8(expected_outline)
+        );
+
+        let non_binary = gray8_plane(2, 1, vec![0, 128]);
+        assert!(non_binary.process(Operation::FillHoles, None).is_err());
+        assert!(non_binary.process(Operation::Outline, None).is_err());
+    }
+
+    #[test]
+    fn analyze_particles_matches_fiji_reference_and_outputs() {
+        let mut pixels = vec![0u8; 24 * 16];
+        let mut paint_rect = |x0: usize, y0: usize, x1: usize, y1: usize, val: u8| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    pixels[y * 24 + x] = val;
+                }
+            }
+        };
+        paint_rect(2, 2, 6, 5, 255); // 4x3 solid
+        paint_rect(9, 2, 14, 7, 255); // 5x5 outer
+        paint_rect(10, 3, 13, 6, 0); // 3x3 hole
+        paint_rect(18, 3, 19, 11, 255); // 1x8 bar
+        paint_rect(0, 10, 3, 14, 255); // 3x4 touching left edge
+
+        let plane = gray8_plane(24, 16, pixels);
+
+        // Legacy particles() stays intact.
+        let legacy = plane.particles(None).unwrap();
+        assert_eq!(legacy.len(), 4);
+        assert_eq!(legacy[0].count, 12);
+
+        let assert_close = |a: f64, b: f64| {
+            assert!((a - b).abs() < 1e-12, "expected {b}, got {a}");
+        };
+
+        // 1. Default options
+        let (all, none_out) = plane
+            .analyze_particles(
+                None,
+                None,
+                &ParticleOptions::default(),
+                ParticleOutput::None,
+            )
+            .unwrap();
+        assert!(none_out.is_none());
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].count, 12);
+        assert_close(all[0].area, 12.0);
+        assert_close(all[0].perimeter, 11.65685424949238);
+        assert_close(all[0].circularity, 1.0);
+        assert_eq!(all[0].centroid, [4.0, 3.5]);
+        assert_eq!(
+            all[0].bounds,
+            RectRoi {
+                x0: 2,
+                y0: 2,
+                x1: 6,
+                y1: 5
+            }
+        );
+
+        assert_eq!(all[1].count, 16);
+        assert_close(all[1].area, 16.0);
+        assert_close(all[1].perimeter, 17.65685424949238);
+        assert_close(all[1].circularity, 0.6449160457581656);
+        assert_eq!(all[1].centroid, [11.5, 4.5]);
+
+        assert_eq!(all[2].count, 8);
+        assert_close(all[2].area, 8.0);
+        assert_close(all[2].perimeter, 16.82842712474619);
+        assert_close(all[2].circularity, 0.35498728546441755);
+        assert_eq!(all[2].centroid, [18.5, 7.0]);
+
+        assert_eq!(all[3].count, 12);
+        assert_close(all[3].area, 12.0);
+        assert_close(all[3].perimeter, 11.65685424949238);
+        assert_close(all[3].circularity, 1.0);
+        assert_eq!(all[3].centroid, [1.5, 12.0]);
+
+        // Every traced polygon selection covers the outer bounding footprint accurately.
+        for x in 2..6 {
+            for y in 2..5 {
+                assert!(all[0].selection.contains(x, y));
+            }
+        }
+        assert!(!all[0].selection.contains(1, 2));
+        assert!(!all[0].selection.contains(6, 2));
+
+        // 2. exclude_edges
+        let (no_edges, _) = plane
+            .analyze_particles(
+                None,
+                None,
+                &ParticleOptions {
+                    exclude_edges: true,
+                    ..ParticleOptions::default()
+                },
+                ParticleOutput::None,
+            )
+            .unwrap();
+        assert_eq!(no_edges.len(), 3);
+
+        // 3. include_holes + Masks output
+        let (filled, masks) = plane
+            .analyze_particles(
+                None,
+                None,
+                &ParticleOptions {
+                    include_holes: true,
+                    ..ParticleOptions::default()
+                },
+                ParticleOutput::Masks,
+            )
+            .unwrap();
+        assert_eq!(filled.len(), 4);
+        assert_eq!(filled[1].count, 25);
+        assert_close(filled[1].area, 25.0);
+        assert_close(filled[1].perimeter, 17.65685424949238);
+        assert_close(filled[1].circularity, 1.0);
+        let mask_plane = masks.unwrap();
+        assert_eq!(mask_plane.sample(11, 4).unwrap().intensity(), 255.0);
+
+        // 4. Circularity filter + Outlines output
+        let (round_only, outlines) = plane
+            .analyze_particles(
+                None,
+                None,
+                &ParticleOptions {
+                    min_circularity: 0.50,
+                    max_circularity: 1.0,
+                    ..ParticleOptions::default()
+                },
+                ParticleOutput::Outlines,
+            )
+            .unwrap();
+        assert_eq!(round_only.len(), 3);
+        let outline_plane = outlines.unwrap();
+        // Interior of 4x3 rect (x=3..5, y=3) is 0, border is 255, excluded 1x8 bar (x=18, y=3) is 0.
+        assert_eq!(outline_plane.sample(2, 2).unwrap().intensity(), 255.0);
+        assert_eq!(outline_plane.sample(3, 3).unwrap().intensity(), 0.0);
+        assert_eq!(outline_plane.sample(18, 3).unwrap().intensity(), 0.0);
+
+        // 5. Anisotropic calibration
+        let cal = Calibration {
+            pixels_per_unit_x: (2, 1), // 0.5 unit/px
+            pixels_per_unit_y: (1, 2), // 2.0 unit/px
+            unit: "um".into(),
+        };
+        let (cal_res, _) = plane
+            .analyze_particles(
+                Some(&Selection::Rectangle(RectRoi {
+                    x0: 1,
+                    y0: 1,
+                    x1: 7,
+                    y1: 6,
+                })),
+                Some(&cal),
+                &ParticleOptions::default(),
+                ParticleOutput::None,
+            )
+            .unwrap();
+        assert_eq!(cal_res.len(), 1);
+        assert_close(cal_res[0].area, 12.0); // 12 * 0.5 * 2.0
+        assert_eq!(cal_res[0].centroid, [2.0, 7.0]); // [4.0 * 0.5, 3.5 * 2.0]
     }
 }

@@ -3,7 +3,12 @@
 #![forbid(unsafe_code)]
 
 mod analysis;
+pub mod analysis_ext;
 mod color;
+pub mod fft;
+pub mod filters_ext;
+pub mod formats;
+pub mod geometry;
 mod measure;
 mod processing;
 mod raster;
@@ -14,17 +19,26 @@ mod tiff;
 use std::{error::Error, fmt, io, path::PathBuf};
 
 pub use analysis::{
-    histogram, histogram_stack, histogram_with, profile, CustomHistogram, Histogram, Profile,
+    auto_threshold, histogram, histogram_stack, histogram_with, profile, AutoThresholdMethod,
+    CustomHistogram, Histogram, Profile,
 };
+pub use analysis_ext::*;
 pub use color::{arrange_channels, merge_channels, merge_to_rgb, rgb_to_composite, split_channels};
+pub use fft::*;
+pub use filters_ext::*;
+pub use formats::*;
+pub use geometry::*;
 pub use measure::{
     measure_intensity, measure_rect, measure_selection, IntensityMeasurement, MeasurementError,
     RectRoi, RoiMeasurement,
 };
-pub use processing::{Operation, Particle};
+pub use processing::{DetailedParticle, Operation, Particle, ParticleOptions, ParticleOutput};
 pub use raster::{open_image, write_png, Pixel, PixelType, Samples};
 pub use selection::{line_pixels, Point, Selection};
-pub use stack::{open_u16_stack, project_u16_tiff, write_tiff, Axes, Calibration, Stack};
+pub use stack::{
+    open_u16_stack, project_u16_tiff, write_tiff, write_tiff_stack, Axes, Calibration,
+    ProjectionMethod, Stack,
+};
 pub use tiff::open_tiff;
 
 /// A typed plane on an X/Y grid.

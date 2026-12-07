@@ -1,11 +1,12 @@
-use eframe::egui::{self, Color32, PointerButton, Pos2, Rect, Stroke, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, PointerButton, Pos2, Rect, Stroke, pos2, vec2};
 use imagejrs_core::{Point, RectRoi, Selection};
 
 const HANDLE_HIT_RADIUS: f32 = 6.0;
 const SEGMENT_HIT_RADIUS: f32 = 8.0;
 const DENSE_HANDLE_MIN_SPACING: f32 = 10.0;
+const DEFAULT_ROUNDED_RECT_RADIUS: f64 = 10.0;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
     Ellipse,
     Polygon,
@@ -16,7 +17,22 @@ pub enum Shape {
     Point,
 }
 
-#[derive(Default)]
+/// Interactive canvas selection tool covering legacy `Shape` variants plus `Angle`, `MultiPoint`, and `RoundedRect`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum SelectionTool {
+    Shape(Shape),
+    Angle,
+    MultiPoint,
+    RoundedRect,
+}
+
+impl From<Shape> for SelectionTool {
+    fn from(shape: Shape) -> Self {
+        Self::Shape(shape)
+    }
+}
+
 pub struct ShapeInput {
     points: Vec<Point>,
     moving: Option<(Point, Selection)>,
@@ -24,7 +40,25 @@ pub struct ShapeInput {
     cursor: Option<Point>,
     hover_pos: Option<Pos2>,
     consumed_pointer: bool,
-    active_tool: Option<Shape>,
+    active_tool: Option<SelectionTool>,
+    show_point_labels: bool,
+    rounded_rect_corner_radius: f64,
+}
+
+impl Default for ShapeInput {
+    fn default() -> Self {
+        Self {
+            points: Vec::new(),
+            moving: None,
+            resizing: None,
+            cursor: None,
+            hover_pos: None,
+            consumed_pointer: false,
+            active_tool: None,
+            show_point_labels: true,
+            rounded_rect_corner_radius: DEFAULT_ROUNDED_RECT_RADIUS,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +84,35 @@ impl ShapeInput {
             || self.resizing.is_some()
     }
 
+    #[allow(dead_code)]
+    pub fn set_show_point_labels(&mut self, show: bool) {
+        self.show_point_labels = show;
+    }
+
+    #[allow(dead_code)]
+    pub fn show_point_labels(&self) -> bool {
+        self.show_point_labels
+    }
+
+    #[allow(dead_code)]
+    pub fn set_rounded_rect_corner_radius(&mut self, radius: f64) {
+        if radius.is_finite() && radius >= 0.0 {
+            self.rounded_rect_corner_radius = radius;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn rounded_rect_corner_radius(&self) -> f64 {
+        self.rounded_rect_corner_radius
+    }
+
+    /// Build a rounded-rectangle `Selection::Polygon` inside half-open `roi` bounds.
+    #[allow(dead_code)]
+    pub fn rounded_rect_polygon(roi: RectRoi, corner_radius: f64) -> Selection {
+        rounded_rect_polygon(roi, corner_radius)
+    }
+
+    #[cfg(test)]
     pub fn show(
         &mut self,
         ui: &egui::Ui,
@@ -70,6 +133,7 @@ impl ShapeInput {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn show_interactive(
         &mut self,
@@ -78,6 +142,28 @@ impl ShapeInput {
         image: Rect,
         dimensions: [u32; 2],
         tool: Option<Shape>,
+        selected: Option<&Selection>,
+        allow_edit_existing: bool,
+    ) -> Option<Selection> {
+        self.show_tool(
+            ui,
+            viewport,
+            image,
+            dimensions,
+            tool.map(SelectionTool::Shape),
+            selected,
+            allow_edit_existing,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_tool(
+        &mut self,
+        ui: &egui::Ui,
+        viewport: Rect,
+        image: Rect,
+        dimensions: [u32; 2],
+        tool: Option<SelectionTool>,
         selected: Option<&Selection>,
         allow_edit_existing: bool,
     ) -> Option<Selection> {
@@ -149,7 +235,8 @@ impl ShapeInput {
                                     }
                                     if can_translate_by_click(
                                         selection, image, dimensions, *pos, point,
-                                    ) || modifiers.shift
+                                    ) || (modifiers.shift
+                                        && tool != Some(SelectionTool::MultiPoint))
                                     {
                                         self.consumed_pointer = true;
                                         self.moving = Some((point, selection.clone()));
@@ -161,23 +248,56 @@ impl ShapeInput {
                                 && image.contains(*pos)
                             {
                                 self.consumed_pointer = true;
-                                if tool == Shape::Point {
-                                    completed = Some(Selection::Point(point));
-                                } else if tool == Shape::Polyline {
-                                    if input.pointer.button_double_clicked(PointerButton::Primary) {
-                                        if self.points.len() >= 2 {
-                                            completed = Some(Selection::Polyline(std::mem::take(
-                                                &mut self.points,
-                                            )));
+                                match tool {
+                                    SelectionTool::Shape(Shape::Point) => {
+                                        completed = Some(Selection::Point(point));
+                                    }
+                                    SelectionTool::MultiPoint => {
+                                        let mut points = match completed.as_ref().or(selected) {
+                                            Some(Selection::MultiPoint(existing)) => {
+                                                existing.clone()
+                                            }
+                                            _ => Vec::new(),
+                                        };
+                                        points.push(point);
+                                        completed = Some(Selection::MultiPoint(points));
+                                    }
+                                    SelectionTool::Angle => {
+                                        self.points.push(point);
+                                        if self.points.len() == 3 {
+                                            let pts =
+                                                [self.points[0], self.points[1], self.points[2]];
+                                            self.points.clear();
+                                            completed = Some(Selection::Angle(pts));
                                         }
-                                    } else if self.points.last() != Some(&point) {
+                                    }
+                                    SelectionTool::Shape(Shape::Polyline) => {
+                                        if input
+                                            .pointer
+                                            .button_double_clicked(PointerButton::Primary)
+                                        {
+                                            if self.points.len() >= 2 {
+                                                completed = Some(Selection::Polyline(
+                                                    std::mem::take(&mut self.points),
+                                                ));
+                                            }
+                                        } else if self.points.last() != Some(&point) {
+                                            self.points.push(point);
+                                        }
+                                    }
+                                    SelectionTool::Shape(Shape::Polygon) => {
                                         self.points.push(point);
                                     }
-                                } else if tool == Shape::Polygon {
-                                    self.points.push(point);
-                                } else {
-                                    self.points.clear();
-                                    self.points.push(point);
+                                    SelectionTool::Shape(
+                                        Shape::Ellipse
+                                        | Shape::Freehand
+                                        | Shape::Line
+                                        | Shape::Freeline,
+                                    )
+                                    | SelectionTool::RoundedRect => {
+                                        self.points.clear();
+                                        self.points.push(point);
+                                    }
                                 }
                             }
                         }
@@ -185,8 +305,10 @@ impl ShapeInput {
                             self.hover_pos = Some(*position);
                             let point = coordinate(*position);
                             self.cursor = Some(point);
-                            if matches!(tool, Some(Shape::Freehand | Shape::Freeline))
-                                && self.moving.is_none()
+                            if matches!(
+                                tool,
+                                Some(SelectionTool::Shape(Shape::Freehand | Shape::Freeline))
+                            ) && self.moving.is_none()
                                 && self.resizing.is_none()
                                 && !self.points.is_empty()
                                 && self.points.last() != Some(&point)
@@ -215,14 +337,22 @@ impl ShapeInput {
                                 );
                                 completed = Some(selection);
                             } else if let Some(tool) = tool
-                                && !matches!(tool, Shape::Polygon | Shape::Polyline)
+                                && !matches!(
+                                    tool,
+                                    SelectionTool::Shape(
+                                        Shape::Polygon | Shape::Polyline | Shape::Point
+                                    ) | SelectionTool::Angle
+                                        | SelectionTool::MultiPoint
+                                )
                                 && !self.points.is_empty()
                             {
                                 self.consumed_pointer = true;
-                                if tool == Shape::Freeline && self.points.last() != Some(&end) {
+                                if tool == SelectionTool::Shape(Shape::Freeline)
+                                    && self.points.last() != Some(&end)
+                                {
                                     self.points.push(end);
                                 }
-                                completed = self.preview(tool, end);
+                                completed = self.preview_tool(tool, end);
                                 self.points.clear();
                             }
                         }
@@ -235,12 +365,20 @@ impl ShapeInput {
                             key: egui::Key::Enter,
                             pressed: true,
                             ..
-                        } if matches!(tool, Some(Shape::Polygon | Shape::Polyline)) => {
-                            if tool == Some(Shape::Polygon) && self.points.len() >= 3 {
+                        } if matches!(
+                            tool,
+                            Some(SelectionTool::Shape(Shape::Polygon | Shape::Polyline))
+                        ) =>
+                        {
+                            if tool == Some(SelectionTool::Shape(Shape::Polygon))
+                                && self.points.len() >= 3
+                            {
                                 self.consumed_pointer = true;
                                 completed =
                                     Some(Selection::Polygon(std::mem::take(&mut self.points)));
-                            } else if tool == Some(Shape::Polyline) && self.points.len() >= 2 {
+                            } else if tool == Some(SelectionTool::Shape(Shape::Polyline))
+                                && self.points.len() >= 2
+                            {
                                 self.consumed_pointer = true;
                                 completed =
                                     Some(Selection::Polyline(std::mem::take(&mut self.points)));
@@ -274,11 +412,18 @@ impl ShapeInput {
                 );
                 Some(selection)
             } else {
-                tool.and_then(|tool| self.preview(tool, cursor))
+                tool.and_then(|tool| self.preview_tool(tool, cursor))
             }
         });
         if let Some(selection) = completed.as_ref().or(preview.as_ref()).or(selected) {
-            draw(ui, viewport, image, dimensions, selection);
+            draw_with_options(
+                ui,
+                viewport,
+                image,
+                dimensions,
+                selection,
+                self.show_point_labels,
+            );
             if tool.is_some() || allow_edit_existing {
                 let pointer_pos = ui
                     .input(|input| input.pointer.hover_pos())
@@ -303,41 +448,146 @@ impl ShapeInput {
                     active_handle,
                 );
             }
+        } else if tool == Some(SelectionTool::Angle)
+            && self.points.len() == 1
+            && let Some(cursor) = self.cursor
+        {
+            draw_angle_first_ray(ui, viewport, image, dimensions, self.points[0], cursor);
         }
         completed
     }
 
-    fn preview(&self, tool: Shape, end: Point) -> Option<Selection> {
+    fn preview_tool(&self, tool: SelectionTool, end: Point) -> Option<Selection> {
         let [x, y] = *self.points.first()?;
         let [ex, ey] = end;
         match tool {
-            Shape::Ellipse => Some(Selection::Ellipse(RectRoi {
+            SelectionTool::Shape(Shape::Ellipse) => Some(Selection::Ellipse(RectRoi {
                 x0: x.min(ex),
                 y0: y.min(ey),
                 x1: x.max(ex) + 1,
                 y1: y.max(ey) + 1,
             })),
-            Shape::Line => Some(Selection::Line([[x, y], end])),
-            Shape::Freehand if self.points.len() >= 3 => {
+            SelectionTool::RoundedRect => Some(rounded_rect_polygon(
+                RectRoi {
+                    x0: x.min(ex),
+                    y0: y.min(ey),
+                    x1: x.max(ex) + 1,
+                    y1: y.max(ey) + 1,
+                },
+                self.rounded_rect_corner_radius,
+            )),
+            SelectionTool::Shape(Shape::Line) => Some(Selection::Line([[x, y], end])),
+            SelectionTool::Shape(Shape::Freehand) if self.points.len() >= 3 => {
                 Some(Selection::Freehand(self.points.clone()))
             }
-            Shape::Freeline if self.points.len() >= 2 => {
+            SelectionTool::Shape(Shape::Freeline) if self.points.len() >= 2 => {
                 Some(Selection::Freeline(self.points.clone()))
             }
-            Shape::Polygon => {
+            SelectionTool::Shape(Shape::Polygon) => {
                 let mut points = self.points.clone();
                 points.push(end);
                 Some(Selection::Polygon(points))
             }
-            Shape::Polyline => {
+            SelectionTool::Shape(Shape::Polyline) => {
                 let mut points = self.points.clone();
                 if points.last() != Some(&end) {
                     points.push(end);
                 }
                 (points.len() >= 2).then_some(Selection::Polyline(points))
             }
+            SelectionTool::Angle if self.points.len() == 2 => {
+                Some(Selection::Angle([self.points[0], self.points[1], end]))
+            }
             _ => None,
         }
+    }
+}
+
+fn rounded_rect_polygon(roi: RectRoi, corner_radius: f64) -> Selection {
+    if roi.is_empty() {
+        return Selection::Polygon(Vec::new());
+    }
+    let min_x = roi.x0;
+    let min_y = roi.y0;
+    let max_x = roi.x1.saturating_sub(1);
+    let max_y = roi.y1.saturating_sub(1);
+    let w = f64::from(max_x.saturating_sub(min_x));
+    let h = f64::from(max_y.saturating_sub(min_y));
+    let r = if corner_radius.is_finite() {
+        corner_radius.max(0.0).min(w * 0.5).min(h * 0.5)
+    } else {
+        0.0
+    };
+    if r < 1.0 || w < 2.0 || h < 2.0 {
+        let mut pts = Vec::new();
+        for p in [
+            [min_x, min_y],
+            [max_x, min_y],
+            [max_x, max_y],
+            [min_x, max_y],
+        ] {
+            if pts.last() != Some(&p) {
+                pts.push(p);
+            }
+        }
+        return Selection::Polygon(pts);
+    }
+    let mut pts = Vec::with_capacity(28);
+    let arcs = [
+        (
+            f64::from(min_x) + r,
+            f64::from(min_y) + r,
+            std::f64::consts::PI,
+            1.5 * std::f64::consts::PI,
+        ),
+        (
+            f64::from(max_x) - r,
+            f64::from(min_y) + r,
+            1.5 * std::f64::consts::PI,
+            std::f64::consts::TAU,
+        ),
+        (
+            f64::from(max_x) - r,
+            f64::from(max_y) - r,
+            0.0,
+            0.5 * std::f64::consts::PI,
+        ),
+        (
+            f64::from(min_x) + r,
+            f64::from(max_y) - r,
+            0.5 * std::f64::consts::PI,
+            std::f64::consts::PI,
+        ),
+    ];
+    let steps = 6usize;
+    for (cx, cy, a0, a1) in arcs {
+        for step in 0..=steps {
+            let t = step as f64 / steps as f64;
+            let a = a0 + (a1 - a0) * t;
+            let px = (cx + r * a.cos())
+                .round()
+                .clamp(f64::from(min_x), f64::from(max_x)) as u32;
+            let py = (cy + r * a.sin())
+                .round()
+                .clamp(f64::from(min_y), f64::from(max_y)) as u32;
+            let pt = [px, py];
+            if pts.last() != Some(&pt) {
+                pts.push(pt);
+            }
+        }
+    }
+    if pts.len() > 1 && pts.first() == pts.last() {
+        pts.pop();
+    }
+    if pts.len() < 3 {
+        Selection::Polygon(vec![
+            [min_x, min_y],
+            [max_x, min_y],
+            [max_x, max_y],
+            [min_x, max_y],
+        ])
+    } else {
+        Selection::Polygon(pts)
     }
 }
 
@@ -366,6 +616,7 @@ fn closest_segment(
         Selection::Polyline(points) | Selection::Freeline(points) => {
             (points.as_slice(), false, scale * 0.5)
         }
+        Selection::Angle(points) => (points.as_slice(), false, scale * 0.5),
         _ => return None,
     };
     if points.len() < 2 {
@@ -398,11 +649,15 @@ fn can_translate_by_click(
             roi.x1 > roi.x0 && roi.y1 > roi.y0 && selection.contains(point[0], point[1])
         }
         Selection::Polygon(_) | Selection::Freehand(_) => selection.contains(point[0], point[1]),
-        Selection::Polyline(_) | Selection::Freeline(_) => {
+        Selection::Polyline(_) | Selection::Freeline(_) | Selection::Angle(_) => {
             closest_segment(selection, image, dimensions, pos)
                 .is_some_and(|(_, dist)| dist <= SEGMENT_HIT_RADIUS)
         }
-        Selection::Line(_) | Selection::Point(_) | Selection::Rectangle(_) => false,
+        Selection::Mask { .. } => selection.contains(point[0], point[1]),
+        Selection::Line(_)
+        | Selection::Point(_)
+        | Selection::MultiPoint(_)
+        | Selection::Rectangle(_) => false,
     }
 }
 
@@ -411,6 +666,7 @@ fn delete_vertex(selection: &Selection, index: usize) -> Option<Selection> {
     let min_points = match &updated {
         Selection::Polygon(_) | Selection::Freehand(_) => 3,
         Selection::Polyline(_) | Selection::Freeline(_) => 2,
+        Selection::MultiPoint(_) => 0,
         _ => return None,
     };
     match &mut updated {
@@ -418,6 +674,7 @@ fn delete_vertex(selection: &Selection, index: usize) -> Option<Selection> {
         | Selection::Freehand(points)
         | Selection::Polyline(points)
         | Selection::Freeline(points)
+        | Selection::MultiPoint(points)
             if points.len() > min_points && index < points.len() =>
         {
             points.remove(index);
@@ -524,7 +781,9 @@ fn draw_handles(
         } else {
             (5.0, Color32::YELLOW, 1.0)
         };
-        if matches!(selection, Selection::Point(_)) && (is_active || is_hovered) {
+        if matches!(selection, Selection::Point(_) | Selection::MultiPoint(_))
+            && (is_active || is_hovered)
+        {
             let arm = 7.0;
             let highlight = Stroke::new(1.5, fill);
             painter.line_segment(
@@ -600,11 +859,12 @@ fn handles(selection: &Selection, image: Rect, [width, height]: [u32; 2]) -> Vec
                 (Handle::Midpoint, pa.lerp(pb, 0.5)),
             ]
         }
-        Selection::Polyline(points) | Selection::Freeline(points) => {
-            vertex_handles(points, scale * 0.5)
-        }
+        Selection::Polyline(points)
+        | Selection::Freeline(points)
+        | Selection::MultiPoint(points) => vertex_handles(points, scale * 0.5),
+        Selection::Angle(points) => vertex_handles(points, scale * 0.5),
         Selection::Point([x, y]) => vec![(Handle::Vertex(0), edge(*x, *y) + scale * 0.5)],
-        Selection::Rectangle(_) => Vec::new(),
+        Selection::Rectangle(_) | Selection::Mask { .. } => Vec::new(),
     }
 }
 
@@ -630,7 +890,8 @@ fn resize(handle: Handle, mut selection: Selection, point: Point) -> Selection {
             Selection::Polygon(points)
             | Selection::Freehand(points)
             | Selection::Polyline(points)
-            | Selection::Freeline(points),
+            | Selection::Freeline(points)
+            | Selection::MultiPoint(points),
         ) => {
             if let Some(slot) = points.get_mut(index) {
                 *slot = point;
@@ -641,18 +902,49 @@ fn resize(handle: Handle, mut selection: Selection, point: Point) -> Selection {
                 *slot = point;
             }
         }
+        (Handle::Vertex(index), Selection::Angle(points)) => {
+            if let Some(slot) = points.get_mut(index) {
+                *slot = point;
+            }
+        }
         (Handle::Vertex(_), Selection::Point(position)) => *position = point,
         _ => {}
     }
     selection
 }
 
-fn draw(
+fn draw_angle_first_ray(
+    ui: &egui::Ui,
+    viewport: Rect,
+    image: Rect,
+    [width, height]: [u32; 2],
+    start: Point,
+    cursor: Point,
+) {
+    let painter = ui.painter_at(viewport);
+    let scale = image.size() / vec2(width as f32, height as f32);
+    let center = |[x, y]: Point| image.min + vec2(x as f32, y as f32) * scale + scale * 0.5;
+    let p0 = center(start);
+    let p1 = center(cursor);
+    let stroke = Stroke::new(1.5, Color32::YELLOW);
+    painter.line_segment([p0, p1], stroke);
+    let mark = Rect::from_center_size(p0, vec2(5.0, 5.0));
+    painter.rect_filled(mark, 0.0, Color32::YELLOW);
+    painter.rect_stroke(
+        mark,
+        0.0,
+        Stroke::new(1.0, Color32::BLACK),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn draw_with_options(
     ui: &egui::Ui,
     viewport: Rect,
     image: Rect,
     [width, height]: [u32; 2],
     selection: &Selection,
+    show_point_labels: bool,
 ) {
     let painter = ui.painter_at(viewport);
     let scale = image.size() / vec2(width as f32, height as f32);
@@ -703,6 +995,177 @@ fn draw(
                 [pos2(point.x, point.y - 5.0), pos2(point.x, point.y + 5.0)],
                 stroke,
             );
+        }
+        Selection::Angle(points) => {
+            let c0 = center(points[0]);
+            let c1 = center(points[1]);
+            let c2 = center(points[2]);
+            painter.line_segment([c1, c0], stroke);
+            painter.line_segment([c1, c2], stroke);
+            let v0 = c0 - c1;
+            let v2 = c2 - c1;
+            let len0 = v0.length();
+            let len2 = v2.length();
+            if len0 > 2.0 && len2 > 2.0 {
+                let a0 = v0.y.atan2(v0.x);
+                let a2 = v2.y.atan2(v2.x);
+                let mut diff = (a2 - a0).rem_euclid(std::f32::consts::TAU);
+                if diff > std::f32::consts::PI {
+                    diff -= std::f32::consts::TAU;
+                }
+                let radius = 18.0_f32.min(len0 * 0.45).min(len2 * 0.45);
+                if radius >= 3.0 && diff.abs() > 1e-3 {
+                    let arc_pts: Vec<Pos2> = (0..=20)
+                        .map(|step| {
+                            let ang = a0 + diff * (step as f32 / 20.0);
+                            c1 + vec2(ang.cos(), ang.sin()) * radius
+                        })
+                        .collect();
+                    painter.add(egui::Shape::line(
+                        arc_pts,
+                        Stroke::new(1.2, Color32::YELLOW),
+                    ));
+                }
+            }
+            let deg = Selection::angle_degrees(*points);
+            let label = format!("angle={deg:.1}°");
+            let galley = painter.layout_no_wrap(label, FontId::proportional(11.5), Color32::YELLOW);
+            let pad = vec2(4.0, 2.0);
+            let pill_size = galley.size() + pad * 2.0;
+            let raw_pos = c1 + vec2(10.0, -20.0);
+            let px = raw_pos.x.clamp(
+                viewport.min.x,
+                (viewport.max.x - pill_size.x).max(viewport.min.x),
+            );
+            let py = raw_pos.y.clamp(
+                viewport.min.y,
+                (viewport.max.y - pill_size.y).max(viewport.min.y),
+            );
+            let pill = Rect::from_min_size(pos2(px, py), pill_size);
+            painter.rect_filled(pill, 2.0, Color32::from_black_alpha(170));
+            painter.galley(pill.min + pad, galley, Color32::YELLOW);
+        }
+        Selection::MultiPoint(points) => {
+            for (index, &point) in points.iter().enumerate() {
+                let point = center(point);
+                painter.line_segment(
+                    [pos2(point.x - 5.0, point.y), pos2(point.x + 5.0, point.y)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [pos2(point.x, point.y - 5.0), pos2(point.x, point.y + 5.0)],
+                    stroke,
+                );
+                if show_point_labels {
+                    painter.text(
+                        point + vec2(6.0, -8.0),
+                        Align2::LEFT_CENTER,
+                        format!("{}", index + 1),
+                        FontId::proportional(11.0),
+                        Color32::YELLOW,
+                    );
+                }
+            }
+        }
+        Selection::Mask { bounds, mask } => {
+            let w = bounds.width() as usize;
+            let h = bounds.height() as usize;
+            if w > 0 && h > 0 && w.checked_mul(h) == Some(mask.len()) {
+                for ly in 0..h {
+                    let y = bounds.y0 + ly as u32;
+                    let mut lx = 0usize;
+                    while lx < w {
+                        let top = mask[ly * w + lx] && (ly == 0 || !mask[(ly - 1) * w + lx]);
+                        if top {
+                            let start = lx;
+                            while lx < w
+                                && mask[ly * w + lx]
+                                && (ly == 0 || !mask[(ly - 1) * w + lx])
+                            {
+                                lx += 1;
+                            }
+                            painter.line_segment(
+                                [
+                                    edge(bounds.x0 + start as u32, y),
+                                    edge(bounds.x0 + lx as u32, y),
+                                ],
+                                stroke,
+                            );
+                        } else {
+                            lx += 1;
+                        }
+                    }
+                    lx = 0;
+                    while lx < w {
+                        let bottom = mask[ly * w + lx] && (ly + 1 == h || !mask[(ly + 1) * w + lx]);
+                        if bottom {
+                            let start = lx;
+                            while lx < w
+                                && mask[ly * w + lx]
+                                && (ly + 1 == h || !mask[(ly + 1) * w + lx])
+                            {
+                                lx += 1;
+                            }
+                            painter.line_segment(
+                                [
+                                    edge(bounds.x0 + start as u32, y + 1),
+                                    edge(bounds.x0 + lx as u32, y + 1),
+                                ],
+                                stroke,
+                            );
+                        } else {
+                            lx += 1;
+                        }
+                    }
+                }
+                for lx in 0..w {
+                    let x = bounds.x0 + lx as u32;
+                    let mut ly = 0usize;
+                    while ly < h {
+                        let left = mask[ly * w + lx] && (lx == 0 || !mask[ly * w + (lx - 1)]);
+                        if left {
+                            let start = ly;
+                            while ly < h
+                                && mask[ly * w + lx]
+                                && (lx == 0 || !mask[ly * w + (lx - 1)])
+                            {
+                                ly += 1;
+                            }
+                            painter.line_segment(
+                                [
+                                    edge(x, bounds.y0 + start as u32),
+                                    edge(x, bounds.y0 + ly as u32),
+                                ],
+                                stroke,
+                            );
+                        } else {
+                            ly += 1;
+                        }
+                    }
+                    ly = 0;
+                    while ly < h {
+                        let right = mask[ly * w + lx] && (lx + 1 == w || !mask[ly * w + (lx + 1)]);
+                        if right {
+                            let start = ly;
+                            while ly < h
+                                && mask[ly * w + lx]
+                                && (lx + 1 == w || !mask[ly * w + (lx + 1)])
+                            {
+                                ly += 1;
+                            }
+                            painter.line_segment(
+                                [
+                                    edge(x + 1, bounds.y0 + start as u32),
+                                    edge(x + 1, bounds.y0 + ly as u32),
+                                ],
+                                stroke,
+                            );
+                        } else {
+                            ly += 1;
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1734,5 +2197,306 @@ mod tests {
         );
         assert_eq!(ignored, None);
         assert!(!input.is_active());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_tool_frame(
+        ctx: &egui::Context,
+        time: f64,
+        input_state: &mut ShapeInput,
+        events: Vec<egui::Event>,
+        viewport: Rect,
+        image: Rect,
+        dimensions: [u32; 2],
+        tool: Option<SelectionTool>,
+        selected: Option<&Selection>,
+        allow_edit_existing: bool,
+    ) -> Option<Selection> {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(viewport),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut out = None;
+        let mut full = ctx.run_ui(raw.take(), |ui| {
+            out = input_state.show_tool(
+                ui,
+                viewport,
+                image,
+                dimensions,
+                tool,
+                selected,
+                allow_edit_existing,
+            );
+        });
+        full.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn angle_three_click_handle_drag_and_segment_translate() {
+        let ctx = egui::Context::default();
+        let mut input = ShapeInput::default();
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
+
+        // 1. 3-click placement: [5, 2] -> [2, 2] -> [2, 6]
+        assert_eq!(
+            run_tool_frame(
+                &ctx,
+                1.0,
+                &mut input,
+                click_events(px(5, 2), PointerButton::Primary),
+                rect,
+                rect,
+                [10, 10],
+                Some(SelectionTool::Angle),
+                None,
+                true,
+            ),
+            None
+        );
+        assert!(input.is_active());
+
+        assert_eq!(
+            run_tool_frame(
+                &ctx,
+                2.0,
+                &mut input,
+                click_events(px(2, 2), PointerButton::Primary),
+                rect,
+                rect,
+                [10, 10],
+                Some(SelectionTool::Angle),
+                None,
+                true,
+            ),
+            None
+        );
+
+        let placed = run_tool_frame(
+            &ctx,
+            3.0,
+            &mut input,
+            click_events(px(2, 6), PointerButton::Primary),
+            rect,
+            rect,
+            [10, 10],
+            Some(SelectionTool::Angle),
+            None,
+            true,
+        );
+        let angle = Selection::Angle([[5, 2], [2, 2], [2, 6]]);
+        assert_eq!(placed, Some(angle.clone()));
+        assert_eq!(handles(&angle, rect, [10, 10]).len(), 3);
+
+        // 2. Drag vertex p0 [5, 2] -> [7, 4]
+        let edited_p0 = run_tool_frame(
+            &ctx,
+            4.0,
+            &mut input,
+            drag_events(px(5, 2), px(7, 4), egui::Modifiers::NONE),
+            rect,
+            rect,
+            [10, 10],
+            Some(SelectionTool::Angle),
+            Some(&angle),
+            true,
+        );
+        assert_eq!(edited_p0, Some(Selection::Angle([[7, 4], [2, 2], [2, 6]])));
+
+        // 3. Drag vertex p1 (apex) [2, 2] -> [1, 1]
+        let edited_p1 = run_tool_frame(
+            &ctx,
+            5.0,
+            &mut input,
+            drag_events(px(2, 2), px(1, 1), egui::Modifiers::NONE),
+            rect,
+            rect,
+            [10, 10],
+            Some(SelectionTool::Angle),
+            Some(&angle),
+            true,
+        );
+        assert_eq!(edited_p1, Some(Selection::Angle([[5, 2], [1, 1], [2, 6]])));
+
+        // 4. Drag near segment (between [5,2] and [2,2], e.g. [3,2] away from handles) translates
+        let translated = run_tool_frame(
+            &ctx,
+            6.0,
+            &mut input,
+            drag_events(px(3, 2), px(4, 3), egui::Modifiers::NONE),
+            rect,
+            rect,
+            [10, 10],
+            Some(SelectionTool::Angle),
+            Some(&angle),
+            true,
+        );
+        assert_eq!(translated, Some(Selection::Angle([[6, 3], [3, 3], [3, 7]])));
+    }
+
+    #[test]
+    fn multipoint_append_move_and_alt_delete() {
+        let ctx = egui::Context::default();
+        let mut input = ShapeInput::default();
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
+
+        // 1. First click starts MultiPoint
+        let first = run_tool_frame(
+            &ctx,
+            1.0,
+            &mut input,
+            click_events(px(2, 2), PointerButton::Primary),
+            rect,
+            rect,
+            [10, 10],
+            Some(SelectionTool::MultiPoint),
+            None,
+            true,
+        );
+        assert_eq!(first, Some(Selection::MultiPoint(vec![[2, 2]])));
+
+        // 2. Second click appends
+        let sel1 = first.unwrap();
+        let second = run_tool_frame(
+            &ctx,
+            2.0,
+            &mut input,
+            click_events(px(6, 4), PointerButton::Primary),
+            rect,
+            rect,
+            [10, 10],
+            Some(SelectionTool::MultiPoint),
+            Some(&sel1),
+            true,
+        );
+        let sel2 = Selection::MultiPoint(vec![[2, 2], [6, 4]]);
+        assert_eq!(second, Some(sel2.clone()));
+
+        // 3. Drag first handle from [2, 2] to [3, 7]
+        let moved = run_tool_frame(
+            &ctx,
+            3.0,
+            &mut input,
+            drag_events(px(2, 2), px(3, 7), egui::Modifiers::NONE),
+            rect,
+            rect,
+            [10, 10],
+            Some(SelectionTool::MultiPoint),
+            Some(&sel2),
+            true,
+        );
+        assert_eq!(moved, Some(Selection::MultiPoint(vec![[3, 7], [6, 4]])));
+
+        // 4. Alt+click removes a point when >1, and clears last when ==1
+        let deleted_one = run_tool_frame(
+            &ctx,
+            4.0,
+            &mut input,
+            click_with_modifiers(px(6, 4), egui::Modifiers::ALT),
+            rect,
+            rect,
+            [10, 10],
+            Some(SelectionTool::MultiPoint),
+            Some(&sel2),
+            true,
+        );
+        let remaining = Selection::MultiPoint(vec![[2, 2]]);
+        assert_eq!(deleted_one, Some(remaining.clone()));
+
+        let cleared_last = run_tool_frame(
+            &ctx,
+            5.0,
+            &mut input,
+            click_with_modifiers(px(2, 2), egui::Modifiers::ALT),
+            rect,
+            rect,
+            [10, 10],
+            Some(SelectionTool::MultiPoint),
+            Some(&remaining),
+            true,
+        );
+        assert_eq!(cleared_last, Some(Selection::MultiPoint(Vec::new())));
+    }
+
+    #[test]
+    fn mask_boundary_renders_and_translates_and_rounded_rect_creates_valid_polygon() {
+        let ctx = egui::Context::default();
+        let mut input = ShapeInput::default();
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
+
+        // L-shaped mask in 3x2 bounds at (2, 2)..(5, 4)
+        let mask = Selection::Mask {
+            bounds: RectRoi {
+                x0: 2,
+                y0: 2,
+                x1: 5,
+                y1: 4,
+            },
+            mask: vec![true, true, false, true, false, false],
+        };
+
+        // Clicking on a `true` cell (2, 2) and dragging to (4, 5) translates mask by (+2, +3)
+        let translated = run_tool_frame(
+            &ctx,
+            1.0,
+            &mut input,
+            drag_events(px(2, 2), px(4, 5), egui::Modifiers::NONE),
+            rect,
+            rect,
+            [10, 10],
+            None,
+            Some(&mask),
+            true,
+        );
+        assert_eq!(
+            translated,
+            Some(Selection::Mask {
+                bounds: RectRoi {
+                    x0: 4,
+                    y0: 5,
+                    x1: 7,
+                    y1: 7,
+                },
+                mask: vec![true, true, false, true, false, false],
+            })
+        );
+
+        // RoundedRect drag produces a valid Polygon inside image bounds
+        input.set_rounded_rect_corner_radius(3.0);
+        assert_eq!(input.rounded_rect_corner_radius(), 3.0);
+        input.set_show_point_labels(false);
+        assert!(!input.show_point_labels());
+        let rounded = run_tool_frame(
+            &ctx,
+            2.0,
+            &mut input,
+            drag_events(px(1, 1), px(8, 8), egui::Modifiers::NONE),
+            rect,
+            rect,
+            [10, 10],
+            Some(SelectionTool::RoundedRect),
+            None,
+            true,
+        );
+        match rounded {
+            Some(Selection::Polygon(pts)) => {
+                assert!(pts.len() >= 4);
+                let bounds = Selection::Polygon(pts).bounds().unwrap();
+                assert!(bounds.x0 >= 1 && bounds.y0 >= 1 && bounds.x1 <= 9 && bounds.y1 <= 9);
+            }
+            other => panic!("expected Polygon from RoundedRect, got {other:?}"),
+        }
+        let direct_rr = ShapeInput::rounded_rect_polygon(
+            RectRoi {
+                x0: 0,
+                y0: 0,
+                x1: 10,
+                y1: 10,
+            },
+            0.0,
+        );
+        assert!(matches!(direct_rr, Selection::Polygon(pts) if pts.len() == 4));
     }
 }

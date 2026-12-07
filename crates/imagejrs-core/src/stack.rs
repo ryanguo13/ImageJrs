@@ -1,4 +1,4 @@
-use crate::{raster::checked_pixels, ImageError, Plane, Samples};
+use crate::{raster::checked_pixels, ImageError, Operation, Plane, RectRoi, Samples};
 use ::tiff::{
     decoder::{ifd::Value, Decoder, DecodingResult},
     encoder::{
@@ -12,9 +12,10 @@ use ::tiff::{
 };
 use std::{
     collections::{BTreeMap, HashSet},
+    fmt::Write as _,
     fs::{self, File},
     io::{BufReader, Read, Seek, SeekFrom, Write},
-    ops::Range,
+    ops::{Range, RangeInclusive},
     path::Path,
 };
 
@@ -54,6 +55,17 @@ const TAG_TILE_OFFSETS: u16 = 324;
 const TAG_TILE_BYTE_COUNTS: u16 = 325;
 const TAG_EXTRA_SAMPLES: u16 = 338;
 const TAG_SAMPLE_FORMAT: u16 = 339;
+
+/// Intensity projection method along the Z-slice axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionMethod {
+    Max,
+    Min,
+    Average,
+    Sum,
+    StdDev,
+    Median,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Axes {
@@ -226,6 +238,436 @@ impl Stack {
         }
         Some(maximum)
     }
+
+    /// Project Z slices `start_slice..=stop_slice` for every `(channel, frame)` in C-fastest order.
+    ///
+    /// For `Rgb8`, `Rgb16`, `Rgba8`, and `Rgba16` stacks, each color channel is projected
+    /// independently while preserving the input `Samples` variant (`Sum` and `StdDev` are rounded
+    /// half-up and clamped to the integer sample range).
+    pub fn z_project(
+        &self,
+        method: ProjectionMethod,
+        start_slice: usize,
+        stop_slice: usize,
+    ) -> Result<Stack, ImageError> {
+        if self.axes.channels == 0
+            || self.axes.frames == 0
+            || start_slice > stop_slice
+            || stop_slice >= self.axes.slices
+        {
+            return Err(ImageError::Unsupported(
+                "invalid z-projection slice range or stack axes".into(),
+            ));
+        }
+        let slice_count = stop_slice - start_slice + 1;
+        let mut projected_planes = Vec::with_capacity(self.axes.channels * self.axes.frames);
+        for frame in 0..self.axes.frames {
+            for channel in 0..self.axes.channels {
+                let mut sources = Vec::with_capacity(slice_count);
+                for slice in start_slice..=stop_slice {
+                    let plane = self.plane(channel, slice, frame).ok_or_else(|| {
+                        ImageError::Unsupported("stack plane index out of bounds".into())
+                    })?;
+                    sources.push(plane);
+                }
+                projected_planes.push(project_plane_slices(&sources, method)?);
+            }
+        }
+        Ok(Stack {
+            planes: projected_planes,
+            axes: Axes {
+                channels: self.axes.channels,
+                slices: 1,
+                frames: self.axes.frames,
+            },
+            spacing: None,
+            unit: self.unit.clone(),
+            display_range: None,
+            calibration: self.calibration.clone(),
+        })
+    }
+
+    /// Copy and optionally crop selected channels, slices, and frames into a new stack.
+    pub fn duplicate(
+        &self,
+        roi: Option<RectRoi>,
+        channels: RangeInclusive<usize>,
+        slices: RangeInclusive<usize>,
+        frames: RangeInclusive<usize>,
+    ) -> Result<Stack, ImageError> {
+        if channels.is_empty()
+            || slices.is_empty()
+            || frames.is_empty()
+            || *channels.end() >= self.axes.channels
+            || *slices.end() >= self.axes.slices
+            || *frames.end() >= self.axes.frames
+        {
+            return Err(ImageError::Unsupported(
+                "duplicate range is empty or exceeds stack axes".into(),
+            ));
+        }
+        let out_channels = channels.end() - channels.start() + 1;
+        let out_slices = slices.end() - slices.start() + 1;
+        let out_frames = frames.end() - frames.start() + 1;
+        let mut duplicated = Vec::with_capacity(out_channels * out_slices * out_frames);
+        for f in frames.clone() {
+            for z in slices.clone() {
+                for c in channels.clone() {
+                    let source = self.plane(c, z, f).ok_or_else(|| {
+                        ImageError::Unsupported("stack plane index out of bounds".into())
+                    })?;
+                    let plane = match roi {
+                        Some(rect) => source.process(Operation::Crop(rect), None)?,
+                        None => source.clone(),
+                    };
+                    duplicated.push(plane);
+                }
+            }
+        }
+        Ok(Stack {
+            planes: duplicated,
+            axes: Axes {
+                channels: out_channels,
+                slices: out_slices,
+                frames: out_frames,
+            },
+            spacing: if out_slices > 1 { self.spacing } else { None },
+            unit: self.unit.clone(),
+            display_range: self.display_range,
+            calibration: self.calibration.clone(),
+        })
+    }
+}
+
+trait IntSample: Copy + Ord + Default + Send + Sync {
+    fn to_u64(self) -> u64;
+    fn to_f64(self) -> f64;
+    fn from_u64_clamped(value: u64) -> Self;
+    fn from_f64_clamped(value: f64) -> Self;
+}
+
+impl IntSample for u8 {
+    fn to_u64(self) -> u64 {
+        u64::from(self)
+    }
+
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+
+    fn from_u64_clamped(value: u64) -> Self {
+        value.min(u64::from(u8::MAX)) as u8
+    }
+
+    fn from_f64_clamped(value: f64) -> Self {
+        value.round().clamp(0.0, f64::from(u8::MAX)) as u8
+    }
+}
+
+impl IntSample for u16 {
+    fn to_u64(self) -> u64 {
+        u64::from(self)
+    }
+
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+
+    fn from_u64_clamped(value: u64) -> Self {
+        value.min(u64::from(u16::MAX)) as u16
+    }
+
+    fn from_f64_clamped(value: f64) -> Self {
+        value.round().clamp(0.0, f64::from(u16::MAX)) as u16
+    }
+}
+
+fn welford_stddev(values: impl Iterator<Item = f64>, count: usize) -> f64 {
+    if count <= 1 {
+        return 0.0;
+    }
+    let mut mean = 0.0;
+    let mut m2 = 0.0;
+    for (idx, x) in values.enumerate() {
+        let delta = x - mean;
+        mean += delta / (idx + 1) as f64;
+        m2 += delta * (x - mean);
+    }
+    (m2 / (count - 1) as f64).sqrt()
+}
+
+fn project_parallel<In: Sync, Out: Send + Clone + Default>(
+    pixel_count: usize,
+    stride: usize,
+    slices: &[&[In]],
+    worker_fn: impl Fn(&mut [Out], usize, &[&[In]]) + Sync,
+) -> Vec<Out> {
+    let mut out = vec![Out::default(); pixel_count * stride];
+    let workers = worker_count(pixel_count, pixel_count);
+    let chunk_elems = pixel_count.div_ceil(workers) * stride;
+    if workers <= 1 || chunk_elems == 0 {
+        worker_fn(&mut out, 0, slices);
+        return out;
+    }
+    std::thread::scope(|scope| {
+        let mut chunks = out.chunks_mut(chunk_elems).enumerate();
+        let first = chunks.next();
+        for (chunk_idx, dst_chunk) in chunks {
+            let start = chunk_idx * chunk_elems;
+            let worker_ref = &worker_fn;
+            scope.spawn(move || worker_ref(dst_chunk, start, slices));
+        }
+        if let Some((chunk_idx, dst_chunk)) = first {
+            let start = chunk_idx * chunk_elems;
+            worker_fn(dst_chunk, start, slices);
+        }
+    });
+    out
+}
+
+fn project_int_native<T: IntSample>(
+    pixel_count: usize,
+    stride: usize,
+    slices: &[&[T]],
+    method: ProjectionMethod,
+) -> Vec<T> {
+    let slice_count = slices.len();
+    project_parallel(pixel_count, stride, slices, |dst_chunk, start, slices| {
+        let mut scratch = if method == ProjectionMethod::Median {
+            Vec::with_capacity(slice_count)
+        } else {
+            Vec::new()
+        };
+        for (local_idx, dst) in dst_chunk.iter_mut().enumerate() {
+            let idx = start + local_idx;
+            *dst = match method {
+                ProjectionMethod::Max => {
+                    let mut best = slices[0][idx];
+                    for &s in &slices[1..] {
+                        best = best.max(s[idx]);
+                    }
+                    best
+                }
+                ProjectionMethod::Min => {
+                    let mut best = slices[0][idx];
+                    for &s in &slices[1..] {
+                        best = best.min(s[idx]);
+                    }
+                    best
+                }
+                ProjectionMethod::Average => {
+                    let sum: u64 = slices.iter().map(|s| s[idx].to_u64()).sum();
+                    let n = slice_count as u64;
+                    T::from_u64_clamped((sum + n / 2) / n)
+                }
+                ProjectionMethod::Sum => {
+                    let sum: u64 = slices.iter().map(|s| s[idx].to_u64()).sum();
+                    T::from_u64_clamped(sum)
+                }
+                ProjectionMethod::StdDev => {
+                    let sd = welford_stddev(slices.iter().map(|s| s[idx].to_f64()), slice_count);
+                    T::from_f64_clamped(sd)
+                }
+                ProjectionMethod::Median => {
+                    scratch.clear();
+                    scratch.extend(slices.iter().map(|s| s[idx]));
+                    scratch.sort_unstable();
+                    if slice_count % 2 == 1 {
+                        scratch[slice_count / 2]
+                    } else {
+                        let a = scratch[slice_count / 2 - 1].to_u64();
+                        let b = scratch[slice_count / 2].to_u64();
+                        T::from_u64_clamped((a + b).div_ceil(2))
+                    }
+                }
+            };
+        }
+    })
+}
+
+fn project_int_f32<T: IntSample>(
+    pixel_count: usize,
+    slices: &[&[T]],
+    method: ProjectionMethod,
+) -> Vec<f32> {
+    let slice_count = slices.len();
+    project_parallel(pixel_count, 1, slices, |dst_chunk, start, slices| {
+        let mut scratch = if method == ProjectionMethod::Median {
+            Vec::with_capacity(slice_count)
+        } else {
+            Vec::new()
+        };
+        for (local_idx, dst) in dst_chunk.iter_mut().enumerate() {
+            let idx = start + local_idx;
+            *dst = match method {
+                ProjectionMethod::Sum => slices.iter().map(|s| s[idx].to_f64()).sum::<f64>() as f32,
+                ProjectionMethod::StdDev => {
+                    welford_stddev(slices.iter().map(|s| s[idx].to_f64()), slice_count) as f32
+                }
+                ProjectionMethod::Median => {
+                    scratch.clear();
+                    scratch.extend(slices.iter().map(|s| s[idx]));
+                    scratch.sort_unstable();
+                    if slice_count % 2 == 1 {
+                        scratch[slice_count / 2].to_f64() as f32
+                    } else {
+                        let a = scratch[slice_count / 2 - 1].to_f64();
+                        let b = scratch[slice_count / 2].to_f64();
+                        ((a + b) * 0.5) as f32
+                    }
+                }
+                _ => unreachable!("project_int_f32 handles Sum, StdDev, Median"),
+            };
+        }
+    })
+}
+
+fn project_f32_slices(pixel_count: usize, slices: &[&[f32]], method: ProjectionMethod) -> Vec<f32> {
+    let slice_count = slices.len();
+    project_parallel(pixel_count, 1, slices, |dst_chunk, start, slices| {
+        let mut scratch = if method == ProjectionMethod::Median {
+            Vec::with_capacity(slice_count)
+        } else {
+            Vec::new()
+        };
+        for (local_idx, dst) in dst_chunk.iter_mut().enumerate() {
+            let idx = start + local_idx;
+            *dst = match method {
+                ProjectionMethod::Max => {
+                    let mut best = slices[0][idx];
+                    for &s in &slices[1..] {
+                        best = best.max(s[idx]);
+                    }
+                    best
+                }
+                ProjectionMethod::Min => {
+                    let mut best = slices[0][idx];
+                    for &s in &slices[1..] {
+                        best = best.min(s[idx]);
+                    }
+                    best
+                }
+                ProjectionMethod::Sum => {
+                    slices.iter().map(|s| f64::from(s[idx])).sum::<f64>() as f32
+                }
+                ProjectionMethod::Average => {
+                    let sum: f64 = slices.iter().map(|s| f64::from(s[idx])).sum();
+                    (sum / slice_count as f64) as f32
+                }
+                ProjectionMethod::StdDev => {
+                    welford_stddev(slices.iter().map(|s| f64::from(s[idx])), slice_count) as f32
+                }
+                ProjectionMethod::Median => {
+                    scratch.clear();
+                    scratch.extend(slices.iter().map(|s| s[idx]));
+                    scratch.sort_unstable_by(f32::total_cmp);
+                    if slice_count % 2 == 1 {
+                        scratch[slice_count / 2]
+                    } else {
+                        let a = f64::from(scratch[slice_count / 2 - 1]);
+                        let b = f64::from(scratch[slice_count / 2]);
+                        ((a + b) * 0.5) as f32
+                    }
+                }
+            };
+        }
+    })
+}
+
+fn project_plane_slices(sources: &[&Plane], method: ProjectionMethod) -> Result<Plane, ImageError> {
+    let first = sources
+        .first()
+        .ok_or_else(|| ImageError::Unsupported("projection requires at least one slice".into()))?;
+    let width = first.width;
+    let height = first.height;
+    let pixel_count = checked_pixels(width, height)?;
+    let kind = first.samples.pixel_type();
+    let expected_len = sample_len(&first.samples);
+
+    for plane in &sources[1..] {
+        if (plane.width, plane.height) != (width, height) {
+            return Err(ImageError::Unsupported(
+                "stack planes have different dimensions".into(),
+            ));
+        }
+        if plane.samples.pixel_type() != kind {
+            return Err(ImageError::Unsupported(
+                "stack planes have different sample types".into(),
+            ));
+        }
+        if sample_len(&plane.samples) != expected_len {
+            return Err(ImageError::Corrupt(
+                "sample buffer length does not match plane dimensions".into(),
+            ));
+        }
+    }
+
+    macro_rules! collect_slices {
+        ($variant:ident) => {{
+            let mut slices = Vec::with_capacity(sources.len());
+            for plane in sources {
+                match &plane.samples {
+                    Samples::$variant(values) => slices.push(values.as_slice()),
+                    _ => unreachable!(),
+                }
+            }
+            slices
+        }};
+    }
+
+    let samples = match &first.samples {
+        Samples::Gray8(_) => {
+            let slices = collect_slices!(Gray8);
+            match method {
+                ProjectionMethod::Max
+                | ProjectionMethod::Min
+                | ProjectionMethod::Average
+                | ProjectionMethod::Median => {
+                    Samples::Gray8(project_int_native(pixel_count, 1, &slices, method))
+                }
+                ProjectionMethod::Sum | ProjectionMethod::StdDev => {
+                    Samples::Gray32(project_int_f32(pixel_count, &slices, method))
+                }
+            }
+        }
+        Samples::Gray16(_) => {
+            let slices = collect_slices!(Gray16);
+            match method {
+                ProjectionMethod::Max | ProjectionMethod::Min | ProjectionMethod::Average => {
+                    Samples::Gray16(project_int_native(pixel_count, 1, &slices, method))
+                }
+                ProjectionMethod::Sum | ProjectionMethod::StdDev | ProjectionMethod::Median => {
+                    Samples::Gray32(project_int_f32(pixel_count, &slices, method))
+                }
+            }
+        }
+        Samples::Gray32(_) => {
+            let slices = collect_slices!(Gray32);
+            Samples::Gray32(project_f32_slices(pixel_count, &slices, method))
+        }
+        Samples::Rgb8(_) => {
+            let slices = collect_slices!(Rgb8);
+            Samples::Rgb8(project_int_native(pixel_count, 3, &slices, method))
+        }
+        Samples::Rgb16(_) => {
+            let slices = collect_slices!(Rgb16);
+            Samples::Rgb16(project_int_native(pixel_count, 3, &slices, method))
+        }
+        Samples::Rgba8(_) => {
+            let slices = collect_slices!(Rgba8);
+            Samples::Rgba8(project_int_native(pixel_count, 4, &slices, method))
+        }
+        Samples::Rgba16(_) => {
+            let slices = collect_slices!(Rgba16);
+            Samples::Rgba16(project_int_native(pixel_count, 4, &slices, method))
+        }
+    };
+
+    Ok(Plane {
+        width,
+        height,
+        samples,
+    })
 }
 
 fn worker_count(pixel_count: usize, units: usize) -> usize {
@@ -1226,33 +1668,108 @@ pub fn project_u16_tiff(path: &Path) -> Result<Plane, ImageError> {
     Ok(maximum)
 }
 
-/// Encode one grayscale u16 plane into a TIFF writer without mutating the source.
+/// Encode one plane into a TIFF writer without mutating the source.
 pub fn write_tiff(
     writer: impl Write + Seek,
     plane: &Plane,
     calibration: Option<&Calibration>,
 ) -> Result<(), ImageError> {
+    let mut tiff = TiffEncoder::new(writer).map_err(decoder_error)?;
+    let description = calibration.map(|cal| format!("ImageJ=1.54p\nunit={}\n", cal.unit));
+    encode_plane_ifd(&mut tiff, plane, calibration, description.as_deref())
+}
+
+/// Encode all planes of a stack in C-fastest order as sequential TIFF IFDs with ImageJ metadata.
+pub fn write_tiff_stack<W: Write + Seek>(writer: W, stack: &Stack) -> Result<(), ImageError> {
+    let planes = stack.planes();
+    if planes.is_empty() {
+        return Err(ImageError::Unsupported("stack cannot be empty".into()));
+    }
+    let description = format_imagej_description(stack, planes.len());
+    let mut tiff = TiffEncoder::new(writer).map_err(decoder_error)?;
+    for (index, plane) in planes.iter().enumerate() {
+        let desc = (index == 0).then_some(description.as_str());
+        encode_plane_ifd(&mut tiff, plane, stack.calibration.as_ref(), desc)?;
+    }
+    Ok(())
+}
+
+fn format_imagej_description(stack: &Stack, count: usize) -> String {
+    let mut desc = String::new();
+    let _ = writeln!(desc, "ImageJ=1.54p");
+    // Omit `images=<count>` so ImageJ1/Fiji `TiffDecoder` reads each IFD's actual `StripOffsets`
+    // rather than assuming contiguous raw planes starting at IFD 0's strip offset.
+    let Axes {
+        channels,
+        slices,
+        frames,
+    } = stack.axes;
+    if count > 1 || channels > 1 || slices > 1 || frames > 1 {
+        let _ = writeln!(desc, "channels={channels}");
+        let _ = writeln!(desc, "slices={slices}");
+        let _ = writeln!(desc, "frames={frames}");
+        let _ = writeln!(desc, "hyperstack=true");
+    }
+    if let Some(spacing) = stack.spacing {
+        let _ = writeln!(desc, "spacing={spacing}");
+    }
+    let unit = stack
+        .calibration
+        .as_ref()
+        .map(|cal| cal.unit.as_str())
+        .filter(|unit| !unit.is_empty())
+        .or_else(|| stack.unit.as_deref().filter(|unit| !unit.is_empty()));
+    if let Some(unit) = unit {
+        let _ = writeln!(desc, "unit={unit}");
+    }
+    if let Some((min, max)) = stack.display_range {
+        let _ = writeln!(desc, "min={min}.0");
+        let _ = writeln!(desc, "max={max}.0");
+    }
+    desc
+}
+
+fn encode_plane_ifd<W: Write + Seek>(
+    tiff: &mut TiffEncoder<W>,
+    plane: &Plane,
+    calibration: Option<&Calibration>,
+    description: Option<&str>,
+) -> Result<(), ImageError> {
     match &plane.samples {
-        Samples::Gray8(values) => encode::<Gray8>(writer, plane, calibration, values),
-        Samples::Gray16(values) => encode::<Gray16>(writer, plane, calibration, values),
-        Samples::Gray32(values) => encode::<Gray32Float>(writer, plane, calibration, values),
-        Samples::Rgb8(values) => encode::<RGB8>(writer, plane, calibration, values),
-        Samples::Rgb16(values) => encode::<RGB16>(writer, plane, calibration, values),
-        Samples::Rgba8(values) => encode::<RGBA8>(writer, plane, calibration, values),
-        Samples::Rgba16(values) => encode::<RGBA16>(writer, plane, calibration, values),
+        Samples::Gray8(values) => {
+            encode_ifd::<Gray8, W>(tiff, plane, calibration, description, values)
+        }
+        Samples::Gray16(values) => {
+            encode_ifd::<Gray16, W>(tiff, plane, calibration, description, values)
+        }
+        Samples::Gray32(values) => {
+            encode_ifd::<Gray32Float, W>(tiff, plane, calibration, description, values)
+        }
+        Samples::Rgb8(values) => {
+            encode_ifd::<RGB8, W>(tiff, plane, calibration, description, values)
+        }
+        Samples::Rgb16(values) => {
+            encode_ifd::<RGB16, W>(tiff, plane, calibration, description, values)
+        }
+        Samples::Rgba8(values) => {
+            encode_ifd::<RGBA8, W>(tiff, plane, calibration, description, values)
+        }
+        Samples::Rgba16(values) => {
+            encode_ifd::<RGBA16, W>(tiff, plane, calibration, description, values)
+        }
     }
 }
 
-fn encode<C: EncoderColor>(
-    writer: impl Write + Seek,
+fn encode_ifd<C: EncoderColor, W: Write + Seek>(
+    tiff: &mut TiffEncoder<W>,
     plane: &Plane,
     calibration: Option<&Calibration>,
+    description: Option<&str>,
     samples: &[C::Inner],
 ) -> Result<(), ImageError>
 where
     [C::Inner]: ::tiff::encoder::TiffValue,
 {
-    let mut tiff = TiffEncoder::new(writer).map_err(decoder_error)?;
     let mut image = tiff
         .new_image::<C>(plane.width, plane.height)
         .map_err(decoder_error)?;
@@ -1262,14 +1779,15 @@ where
         image.x_resolution(Rational { n, d });
         let (n, d) = calibration.pixels_per_unit_y;
         image.y_resolution(Rational { n, d });
-        let description = format!("ImageJ=1.54p\nunit={}\n", calibration.unit);
-        image
-            .encoder()
-            .write_tag(Tag::ImageDescription, description.as_str())
-            .map_err(decoder_error)?;
     } else {
         image.x_resolution(Rational { n: 1, d: 1 });
         image.y_resolution(Rational { n: 1, d: 1 });
+    }
+    if let Some(description) = description {
+        image
+            .encoder()
+            .write_tag(Tag::ImageDescription, description)
+            .map_err(decoder_error)?;
     }
     image.write_data(samples).map_err(decoder_error)
 }
@@ -1344,5 +1862,692 @@ mod tests {
         for (a, b) in comb_vals.iter().zip(&serial) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
+    }
+
+    struct TempTiff(std::path::PathBuf);
+
+    impl TempTiff {
+        fn new(tag: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "imagejrs_stack_test_{}_{}_{}.tif",
+                tag,
+                std::process::id(),
+                id
+            ));
+            Self(path)
+        }
+    }
+
+    impl Drop for TempTiff {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn assert_f32_close(actual: &[f32], expected: &[f32], tol: f32) {
+        assert_eq!(actual.len(), expected.len());
+        for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (a - e).abs() <= tol,
+                "index {i}: actual {a} != expected {e} (tol {tol})"
+            );
+        }
+    }
+
+    #[test]
+    fn write_tiff_stack_round_trips_all_sample_variants() {
+        let sample_planes = vec![
+            Plane::from_samples(2, 2, Samples::Gray8(vec![0, 64, 128, 255])).unwrap(),
+            Plane::from_samples(2, 2, Samples::Gray16(vec![0, 1024, 32768, 65535])).unwrap(),
+            Plane::from_samples(2, 2, Samples::Gray32(vec![-1.5, 0.0, 42.25, 1000.5])).unwrap(),
+            Plane::from_samples(
+                2,
+                2,
+                Samples::Rgb8(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+            )
+            .unwrap(),
+            Plane::from_samples(
+                2,
+                2,
+                Samples::Rgb16(vec![
+                    100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 2000, 65535,
+                ]),
+            )
+            .unwrap(),
+            Plane::from_samples(
+                2,
+                2,
+                Samples::Rgba8(vec![1, 2, 3, 255, 4, 5, 6, 128, 7, 8, 9, 64, 10, 11, 12, 0]),
+            )
+            .unwrap(),
+            Plane::from_samples(
+                2,
+                2,
+                Samples::Rgba16(vec![
+                    10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 65535,
+                ]),
+            )
+            .unwrap(),
+        ];
+
+        for plane in sample_planes {
+            let second_plane = plane.clone();
+            let stack = Stack::from_planes(
+                vec![plane.clone(), second_plane.clone()],
+                Axes {
+                    channels: 1,
+                    slices: 2,
+                    frames: 1,
+                },
+            )
+            .unwrap();
+            let temp = TempTiff::new("variants");
+            {
+                let file = File::create(&temp.0).unwrap();
+                write_tiff_stack(std::io::BufWriter::new(file), &stack).unwrap();
+            }
+            let reopened = crate::open_image(&temp.0).unwrap();
+            assert_eq!(reopened.axes, stack.axes);
+            assert_eq!(reopened.planes().len(), 2);
+            assert_eq!(reopened.plane(0, 0, 0).unwrap(), &plane);
+            assert_eq!(reopened.plane(0, 1, 0).unwrap(), &second_plane);
+        }
+
+        // Single-plane u16 round-trips through open_image and open_u16_stack, and write_tiff remains compatible
+        let single_u16 = Plane::from_samples(2, 2, Samples::Gray16(vec![11, 22, 33, 44])).unwrap();
+        let single_stack = Stack::from_plane(single_u16.clone());
+        let temp_single = TempTiff::new("single_u16");
+        {
+            let file = File::create(&temp_single.0).unwrap();
+            write_tiff_stack(std::io::BufWriter::new(file), &single_stack).unwrap();
+        }
+        assert_eq!(
+            crate::open_image(&temp_single.0)
+                .unwrap()
+                .plane(0, 0, 0)
+                .unwrap(),
+            &single_u16
+        );
+        assert_eq!(
+            open_u16_stack(&temp_single.0)
+                .unwrap()
+                .plane(0, 0, 0)
+                .unwrap(),
+            &single_u16
+        );
+
+        let temp_legacy = TempTiff::new("legacy_write_tiff");
+        {
+            let file = File::create(&temp_legacy.0).unwrap();
+            write_tiff(std::io::BufWriter::new(file), &single_u16, None).unwrap();
+        }
+        assert_eq!(
+            crate::open_image(&temp_legacy.0)
+                .unwrap()
+                .plane(0, 0, 0)
+                .unwrap(),
+            &single_u16
+        );
+        assert_eq!(
+            open_u16_stack(&temp_legacy.0)
+                .unwrap()
+                .plane(0, 0, 0)
+                .unwrap(),
+            &single_u16
+        );
+    }
+
+    #[test]
+    fn write_tiff_stack_round_trips_2x3x2_hyperstack_and_metadata() {
+        let mut planes = Vec::with_capacity(12);
+        for t in 0..2u16 {
+            for z in 0..3u16 {
+                for c in 0..2u16 {
+                    let val = t * 100 + z * 10 + c;
+                    planes.push(Plane::from_samples(4, 3, Samples::Gray16(vec![val; 12])).unwrap());
+                }
+            }
+        }
+        let cal = Calibration {
+            pixels_per_unit_x: (10, 3),
+            pixels_per_unit_y: (20, 7),
+            unit: "micron".into(),
+        };
+        let mut stack = Stack::from_planes(
+            planes.clone(),
+            Axes {
+                channels: 2,
+                slices: 3,
+                frames: 2,
+            },
+        )
+        .unwrap();
+        stack.spacing = Some(2.5);
+        stack.unit = Some("micron".into());
+        stack.display_range = Some((5, 500));
+        stack.calibration = Some(cal.clone());
+
+        let temp = TempTiff::new("hyperstack");
+        {
+            let file = File::create(&temp.0).unwrap();
+            write_tiff_stack(std::io::BufWriter::new(file), &stack).unwrap();
+        }
+
+        // Verify ImageDescription directly via tiff Decoder
+        {
+            let mut dec = Decoder::new(BufReader::new(File::open(&temp.0).unwrap())).unwrap();
+            let desc = dec.get_tag_ascii_string(Tag::ImageDescription).unwrap();
+            assert!(desc.contains("ImageJ=1.54p\n"));
+            assert!(!desc.contains("images="));
+            assert!(desc.contains("channels=2\n"));
+            assert!(desc.contains("slices=3\n"));
+            assert!(desc.contains("frames=2\n"));
+            assert!(desc.contains("hyperstack=true\n"));
+            assert!(desc.contains("spacing=2.5\n"));
+            assert!(desc.contains("unit=micron\n"));
+            assert!(desc.contains("min=5.0\n"));
+            assert!(desc.contains("max=500.0\n"));
+        }
+
+        let reopened = open_u16_stack(&temp.0).unwrap();
+        assert_eq!(
+            reopened.axes,
+            Axes {
+                channels: 2,
+                slices: 3,
+                frames: 2,
+            }
+        );
+        assert_eq!(reopened.spacing, Some(2.5));
+        assert_eq!(reopened.unit.as_deref(), Some("micron"));
+        assert_eq!(reopened.display_range, Some((5, 500)));
+        assert_eq!(reopened.calibration.as_ref(), Some(&cal));
+        assert_eq!(reopened.planes(), planes.as_slice());
+
+        // Also test Stack with unit but no calibration
+        let mut unit_only = Stack::from_planes(
+            vec![
+                Plane::from_samples(2, 2, Samples::Gray8(vec![1, 2, 3, 4])).unwrap(),
+                Plane::from_samples(2, 2, Samples::Gray8(vec![5, 6, 7, 8])).unwrap(),
+            ],
+            Axes {
+                channels: 1,
+                slices: 2,
+                frames: 1,
+            },
+        )
+        .unwrap();
+        unit_only.unit = Some("mm".into());
+        let temp_unit = TempTiff::new("unit_only");
+        {
+            let file = File::create(&temp_unit.0).unwrap();
+            write_tiff_stack(std::io::BufWriter::new(file), &unit_only).unwrap();
+        }
+        let reopened_unit = crate::open_image(&temp_unit.0).unwrap();
+        assert_eq!(reopened_unit.unit.as_deref(), Some("mm"));
+        assert_eq!(
+            reopened_unit.calibration,
+            Some(Calibration {
+                pixels_per_unit_x: (1, 1),
+                pixels_per_unit_y: (1, 1),
+                unit: "mm".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn z_project_matches_fiji_reference_u8_and_u16() {
+        // Synthetic u8 from fiji-wave4-ref.json
+        let u8_slices = vec![
+            Plane::from_samples(4, 2, Samples::Gray8(vec![10, 10, 0, 1, 200, 100, 5, 0])).unwrap(),
+            Plane::from_samples(4, 2, Samples::Gray8(vec![11, 12, 1, 2, 201, 150, 5, 0])).unwrap(),
+            Plane::from_samples(4, 2, Samples::Gray8(vec![14, 13, 2, 4, 202, 200, 5, 255]))
+                .unwrap(),
+            Plane::from_samples(4, 2, Samples::Gray8(vec![20, 20, 4, 5, 203, 255, 5, 255]))
+                .unwrap(),
+        ];
+        let u8_stack = Stack::from_planes(
+            u8_slices,
+            Axes {
+                channels: 1,
+                slices: 4,
+                frames: 1,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            u8_stack
+                .z_project(ProjectionMethod::Max, 0, 3)
+                .unwrap()
+                .plane(0, 0, 0)
+                .unwrap()
+                .samples(),
+            &Samples::Gray8(vec![20, 20, 4, 5, 203, 255, 5, 255])
+        );
+        assert_eq!(
+            u8_stack
+                .z_project(ProjectionMethod::Min, 0, 3)
+                .unwrap()
+                .plane(0, 0, 0)
+                .unwrap()
+                .samples(),
+            &Samples::Gray8(vec![10, 10, 0, 1, 200, 100, 5, 0])
+        );
+        assert_eq!(
+            u8_stack
+                .z_project(ProjectionMethod::Average, 0, 3)
+                .unwrap()
+                .plane(0, 0, 0)
+                .unwrap()
+                .samples(),
+            &Samples::Gray8(vec![14, 14, 2, 3, 202, 176, 5, 128])
+        );
+        assert_eq!(
+            u8_stack
+                .z_project(ProjectionMethod::Median, 0, 3)
+                .unwrap()
+                .plane(0, 0, 0)
+                .unwrap()
+                .samples(),
+            &Samples::Gray8(vec![13, 13, 2, 3, 202, 175, 5, 128])
+        );
+        assert_eq!(
+            u8_stack
+                .z_project(ProjectionMethod::Sum, 0, 3)
+                .unwrap()
+                .plane(0, 0, 0)
+                .unwrap()
+                .samples(),
+            &Samples::Gray32(vec![55.0, 55.0, 7.0, 12.0, 806.0, 705.0, 20.0, 510.0])
+        );
+        let u8_sd_stack = u8_stack.z_project(ProjectionMethod::StdDev, 0, 3).unwrap();
+        let Samples::Gray32(u8_sd) = u8_sd_stack.plane(0, 0, 0).unwrap().samples() else {
+            panic!("expected Gray32 for StdDev");
+        };
+        assert_f32_close(
+            u8_sd,
+            &[
+                4.5, 4.3493295, 1.7078252, 1.8257419, 1.2909944, 66.50501, 0.0, 147.22432,
+            ],
+            1e-5,
+        );
+
+        // Synthetic u16 from fiji-wave4-ref.json
+        let u16_slices = vec![
+            Plane::from_samples(4, 2, Samples::Gray16(vec![10, 10, 0, 1, 200, 60000, 5, 0]))
+                .unwrap(),
+            Plane::from_samples(4, 2, Samples::Gray16(vec![11, 12, 1, 2, 201, 60001, 5, 0]))
+                .unwrap(),
+            Plane::from_samples(
+                4,
+                2,
+                Samples::Gray16(vec![14, 13, 2, 4, 202, 60004, 5, 65535]),
+            )
+            .unwrap(),
+            Plane::from_samples(
+                4,
+                2,
+                Samples::Gray16(vec![20, 20, 4, 5, 203, 60010, 5, 65535]),
+            )
+            .unwrap(),
+        ];
+        let u16_stack = Stack::from_planes(
+            u16_slices,
+            Axes {
+                channels: 1,
+                slices: 4,
+                frames: 1,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            u16_stack
+                .z_project(ProjectionMethod::Max, 0, 3)
+                .unwrap()
+                .plane(0, 0, 0)
+                .unwrap()
+                .samples(),
+            &Samples::Gray16(vec![20, 20, 4, 5, 203, 60010, 5, 65535])
+        );
+        assert_eq!(
+            u16_stack
+                .z_project(ProjectionMethod::Min, 0, 3)
+                .unwrap()
+                .plane(0, 0, 0)
+                .unwrap()
+                .samples(),
+            &Samples::Gray16(vec![10, 10, 0, 1, 200, 60000, 5, 0])
+        );
+        assert_eq!(
+            u16_stack
+                .z_project(ProjectionMethod::Average, 0, 3)
+                .unwrap()
+                .plane(0, 0, 0)
+                .unwrap()
+                .samples(),
+            &Samples::Gray16(vec![14, 14, 2, 3, 202, 60004, 5, 32768])
+        );
+        assert_eq!(
+            u16_stack
+                .z_project(ProjectionMethod::Sum, 0, 3)
+                .unwrap()
+                .plane(0, 0, 0)
+                .unwrap()
+                .samples(),
+            &Samples::Gray32(vec![55.0, 55.0, 7.0, 12.0, 806.0, 240015.0, 20.0, 131070.0])
+        );
+        let u16_sd_stack = u16_stack.z_project(ProjectionMethod::StdDev, 0, 3).unwrap();
+        let Samples::Gray32(u16_sd) = u16_sd_stack.plane(0, 0, 0).unwrap().samples() else {
+            panic!("expected Gray32 for StdDev");
+        };
+        assert_f32_close(
+            u16_sd,
+            &[
+                4.5, 4.3493295, 1.7078252, 1.8257419, 1.2909944, 4.5, 0.0, 37836.65,
+            ],
+            1e-2,
+        );
+        assert_eq!(
+            u16_stack
+                .z_project(ProjectionMethod::Median, 0, 3)
+                .unwrap()
+                .plane(0, 0, 0)
+                .unwrap()
+                .samples(),
+            &Samples::Gray32(vec![12.5, 12.5, 1.5, 3.0, 201.5, 60002.5, 5.0, 32767.5])
+        );
+    }
+
+    #[test]
+    fn z_project_czt_hyperstack_and_subrange_and_color_and_errors() {
+        // czt 2x3x2 matching fiji-wave4-ref.json
+        let values = [0u16, 1, 10, 11, 20, 21, 100, 101, 110, 111, 120, 121];
+        let planes: Vec<Plane> = values
+            .iter()
+            .map(|&v| Plane::from_samples(4, 3, Samples::Gray16(vec![v; 12])).unwrap())
+            .collect();
+        let cal = Calibration {
+            pixels_per_unit_x: (2, 1),
+            pixels_per_unit_y: (2, 1),
+            unit: "um".into(),
+        };
+        let mut czt = Stack::from_planes(
+            planes,
+            Axes {
+                channels: 2,
+                slices: 3,
+                frames: 2,
+            },
+        )
+        .unwrap();
+        czt.spacing = Some(1.5);
+        czt.unit = Some("um".into());
+        czt.calibration = Some(cal.clone());
+
+        for (method, expected) in [
+            (ProjectionMethod::Max, [20.0f32, 21.0, 120.0, 121.0]),
+            (ProjectionMethod::Min, [0.0, 1.0, 100.0, 101.0]),
+            (ProjectionMethod::Average, [10.0, 11.0, 110.0, 111.0]),
+            (ProjectionMethod::Sum, [30.0, 33.0, 330.0, 333.0]),
+            (ProjectionMethod::StdDev, [10.0, 10.0, 10.0, 10.0]),
+            (ProjectionMethod::Median, [10.0, 11.0, 110.0, 111.0]),
+        ] {
+            let proj = czt.z_project(method, 0, 2).unwrap();
+            assert_eq!(
+                proj.axes,
+                Axes {
+                    channels: 2,
+                    slices: 1,
+                    frames: 2,
+                }
+            );
+            assert_eq!(proj.spacing, None);
+            assert_eq!(proj.unit.as_deref(), Some("um"));
+            assert_eq!(proj.calibration.as_ref(), Some(&cal));
+            for (idx, &exp) in expected.iter().enumerate() {
+                let c = idx % 2;
+                let t = idx / 2;
+                let plane = proj.plane(c, 0, t).unwrap();
+                match plane.samples() {
+                    Samples::Gray16(v) => assert!(v.iter().all(|&x| f32::from(x) == exp)),
+                    Samples::Gray32(v) => assert!(v.iter().all(|&x| x == exp)),
+                    other => panic!("unexpected sample type {other:?}"),
+                }
+            }
+        }
+
+        // Single-slice projection -> StdDev must be 0.0
+        let single_sd = czt.z_project(ProjectionMethod::StdDev, 1, 1).unwrap();
+        assert_eq!(
+            single_sd.plane(0, 0, 0).unwrap().samples(),
+            &Samples::Gray32(vec![0.0; 12])
+        );
+
+        // Invalid ranges
+        assert!(czt.z_project(ProjectionMethod::Max, 2, 1).is_err());
+        assert!(czt.z_project(ProjectionMethod::Max, 0, 3).is_err());
+
+        // RGB8 / RGBA16 per-channel projection
+        let rgb_stack = Stack::from_planes(
+            vec![
+                Plane::from_samples(1, 1, Samples::Rgb8(vec![10, 200, 0])).unwrap(),
+                Plane::from_samples(1, 1, Samples::Rgb8(vec![20, 100, 5])).unwrap(),
+            ],
+            Axes {
+                channels: 1,
+                slices: 2,
+                frames: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rgb_stack
+                .z_project(ProjectionMethod::Sum, 0, 1)
+                .unwrap()
+                .plane(0, 0, 0)
+                .unwrap()
+                .samples(),
+            &Samples::Rgb8(vec![30, 255, 5])
+        );
+        assert_eq!(
+            rgb_stack
+                .z_project(ProjectionMethod::Average, 0, 1)
+                .unwrap()
+                .plane(0, 0, 0)
+                .unwrap()
+                .samples(),
+            &Samples::Rgb8(vec![15, 150, 3])
+        );
+    }
+
+    #[test]
+    fn z_project_parallel_is_bit_identical_to_serial_512x512() {
+        let width = 512u32;
+        let height = 512u32;
+        let n = width as usize * height as usize;
+
+        let make_f32_plane = |seed: usize| {
+            let mut v: Vec<f32> = (0..n)
+                .map(|i| ((i.wrapping_mul(31 + seed * 7) % 1009) as f32) - 250.0)
+                .collect();
+            v[3] = f32::NAN;
+            v[4] = if seed == 0 { f32::NAN } else { 12.5 };
+            Plane {
+                width,
+                height,
+                samples: Samples::Gray32(v),
+            }
+        };
+        let planes: Vec<Plane> = (0..4).map(make_f32_plane).collect();
+        let stack = Stack::from_planes(
+            planes.clone(),
+            Axes {
+                channels: 1,
+                slices: 4,
+                frames: 1,
+            },
+        )
+        .unwrap();
+        let slice_refs: Vec<&[f32]> = planes
+            .iter()
+            .map(|p| match p.samples() {
+                Samples::Gray32(v) => v.as_slice(),
+                _ => unreachable!(),
+            })
+            .collect();
+
+        for method in [
+            ProjectionMethod::Max,
+            ProjectionMethod::Min,
+            ProjectionMethod::Average,
+            ProjectionMethod::Sum,
+            ProjectionMethod::StdDev,
+            ProjectionMethod::Median,
+        ] {
+            let proj = stack.z_project(method, 0, 3).unwrap();
+            let Samples::Gray32(par) = proj.plane(0, 0, 0).unwrap().samples() else {
+                unreachable!();
+            };
+
+            // Serial ground truth
+            let mut serial = Vec::with_capacity(n);
+            for i in 0..n {
+                let vals = [
+                    slice_refs[0][i],
+                    slice_refs[1][i],
+                    slice_refs[2][i],
+                    slice_refs[3][i],
+                ];
+                let out = match method {
+                    ProjectionMethod::Max => vals.into_iter().reduce(f32::max).unwrap(),
+                    ProjectionMethod::Min => vals.into_iter().reduce(f32::min).unwrap(),
+                    ProjectionMethod::Sum => vals.into_iter().map(f64::from).sum::<f64>() as f32,
+                    ProjectionMethod::Average => {
+                        (vals.into_iter().map(f64::from).sum::<f64>() / 4.0) as f32
+                    }
+                    ProjectionMethod::StdDev => {
+                        welford_stddev(vals.into_iter().map(f64::from), 4) as f32
+                    }
+                    ProjectionMethod::Median => {
+                        let mut s = vals;
+                        s.sort_unstable_by(f32::total_cmp);
+                        ((f64::from(s[1]) + f64::from(s[2])) * 0.5) as f32
+                    }
+                };
+                serial.push(out);
+            }
+
+            for (idx, (a, b)) in par.iter().zip(&serial).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "method {method:?} mismatch at {idx}: {a} vs {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stack_duplicate_full_subrange_single_roi_and_errors() {
+        let mut planes = Vec::with_capacity(12);
+        for t in 0..2u16 {
+            for z in 0..3u16 {
+                for c in 0..2u16 {
+                    let base = t * 1000 + z * 100 + c * 10;
+                    let data: Vec<u16> = (0..12).map(|p| base + p as u16).collect();
+                    planes.push(Plane::from_samples(4, 3, Samples::Gray16(data)).unwrap());
+                }
+            }
+        }
+        let cal = Calibration {
+            pixels_per_unit_x: (4, 1),
+            pixels_per_unit_y: (4, 1),
+            unit: "um".into(),
+        };
+        let mut stack = Stack::from_planes(
+            planes,
+            Axes {
+                channels: 2,
+                slices: 3,
+                frames: 2,
+            },
+        )
+        .unwrap();
+        stack.spacing = Some(3.0);
+        stack.unit = Some("um".into());
+        stack.display_range = Some((0, 2000));
+        stack.calibration = Some(cal.clone());
+
+        // Full duplicate
+        let full = stack.duplicate(None, 0..=1, 0..=2, 0..=1).unwrap();
+        assert_eq!(full.axes, stack.axes);
+        assert_eq!(full.spacing, Some(3.0));
+        assert_eq!(full.unit.as_deref(), Some("um"));
+        assert_eq!(full.display_range, Some((0, 2000)));
+        assert_eq!(full.calibration.as_ref(), Some(&cal));
+        assert_eq!(full.planes(), stack.planes());
+
+        // Sub-range with multiple slices preserves spacing
+        let sub = stack.duplicate(None, 1..=1, 1..=2, 0..=1).unwrap();
+        assert_eq!(
+            sub.axes,
+            Axes {
+                channels: 1,
+                slices: 2,
+                frames: 2,
+            }
+        );
+        assert_eq!(sub.spacing, Some(3.0));
+        assert_eq!(sub.plane(0, 0, 0), stack.plane(1, 1, 0));
+        assert_eq!(sub.plane(0, 1, 1), stack.plane(1, 2, 1));
+
+        // Single-slice duplicate with ROI crop clears spacing and crops planes
+        let roi = RectRoi {
+            x0: 1,
+            y0: 1,
+            x1: 3,
+            y1: 3,
+        };
+        let cropped = stack.duplicate(Some(roi), 0..=1, 1..=1, 1..=1).unwrap();
+        assert_eq!(
+            cropped.axes,
+            Axes {
+                channels: 2,
+                slices: 1,
+                frames: 1,
+            }
+        );
+        assert_eq!(cropped.spacing, None);
+        assert_eq!(cropped.display_range, Some((0, 2000)));
+        // Original c=1, z=1, t=1 has base 1110; row 1 cols 1..3 => indices 5,6; row 2 cols 1..3 => indices 9,10
+        assert_eq!(
+            cropped.plane(1, 0, 0).unwrap(),
+            &Plane::from_samples(2, 2, Samples::Gray16(vec![1115, 1116, 1119, 1120])).unwrap()
+        );
+
+        // Invalid ranges / ROI
+        #[allow(clippy::reversed_empty_ranges)]
+        let empty_range = 2..=1;
+        assert!(stack.duplicate(None, empty_range, 0..=2, 0..=1).is_err());
+        assert!(stack.duplicate(None, 0..=2, 0..=2, 0..=1).is_err());
+        assert!(stack.duplicate(None, 0..=1, 0..=3, 0..=1).is_err());
+        assert!(stack.duplicate(None, 0..=1, 0..=2, 0..=2).is_err());
+        assert!(stack
+            .duplicate(
+                Some(RectRoi {
+                    x0: 0,
+                    y0: 0,
+                    x1: 5,
+                    y1: 2
+                }),
+                0..=0,
+                0..=0,
+                0..=0
+            )
+            .is_err());
     }
 }

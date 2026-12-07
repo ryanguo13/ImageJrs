@@ -110,7 +110,7 @@ def package(args):
             if not source.is_file():
                 raise SystemExit(f"missing release binary: {source}")
             shutil.copy2(source, stage / source.name)
-        for relative in ("packaging/README.txt", "packaging/TIFF-SUPPORT.md",
+        for relative in ("LICENSE", "packaging/README.txt", "packaging/TIFF-SUPPORT.md",
                          "testdata/calibration-slide-16bit.tif", "testdata/u16-be.tif",
                          "testdata/README.md",
                          "crates/imagejrs-extensions/examples/normalized-mean.json",
@@ -199,7 +199,7 @@ def verify(args):
         found = {p.stem for p in root.iterdir() if p.is_file()}
         if not set(BINARIES) <= found:
             raise SystemExit(f"missing binaries: {sorted(set(BINARIES) - found)}")
-        for name in ("BUILD-PROVENANCE.json", "SOURCE-SHA256SUMS.txt", "DEPENDENCY-LICENSES.csv", "README.txt", "TIFF-SUPPORT.md"):
+        for name in ("LICENSE", "BUILD-PROVENANCE.json", "SOURCE-SHA256SUMS.txt", "DEPENDENCY-LICENSES.csv", "README.txt", "TIFF-SUPPORT.md"):
             if not (root / name).is_file():
                 raise SystemExit(f"missing required file: {name}")
         if not (root / "licenses").is_dir() or not any((root / "licenses").iterdir()):

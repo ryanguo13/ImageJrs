@@ -1,8 +1,12 @@
 use eframe::egui::{
-    self, Color32, ColorImage, Event, ImageData, PointerButton, Pos2, Rect, Sense, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
+    self, Align2, Color32, ColorImage, Event, FontId, ImageData, PointerButton, Pos2, Rect, Sense,
+    Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, WidgetInfo, accesskit::Role, pos2,
+    vec2,
 };
-use imagejrs_core::{Pixel, Plane, RectRoi, Samples, Stack};
+use imagejrs_core::{
+    Anchor, LutId, Pixel, Plane, Point, RectRoi, Samples, ScaleBarOptions, Selection, Stack,
+    lut_table,
+};
 use std::sync::Arc;
 
 const FULL: u16 = u16::MAX;
@@ -37,6 +41,44 @@ impl Lut {
         }
     }
 
+    pub fn to_lut_id(self) -> LutId {
+        match self {
+            Self::Gray => LutId::Grays,
+            Self::Inverted => LutId::Invert,
+            Self::Fire => LutId::Fire,
+            Self::Red => LutId::Red,
+            Self::Green => LutId::Green,
+            Self::Blue => LutId::Blue,
+            Self::Cyan => LutId::Cyan,
+            Self::Magenta => LutId::Magenta,
+            Self::Yellow => LutId::Yellow,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn try_from_lut_id(id: LutId) -> Option<Self> {
+        match id {
+            LutId::Grays => Some(Self::Gray),
+            LutId::Invert => Some(Self::Inverted),
+            LutId::Fire => Some(Self::Fire),
+            LutId::Red => Some(Self::Red),
+            LutId::Green => Some(Self::Green),
+            LutId::Blue => Some(Self::Blue),
+            LutId::Cyan => Some(Self::Cyan),
+            LutId::Magenta => Some(Self::Magenta),
+            LutId::Yellow => Some(Self::Yellow),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code, clippy::wrong_self_convention)]
+    pub fn to_table(&self) -> [[u8; 3]; 256] {
+        std::array::from_fn(|value| {
+            let c = self.color(value as u8);
+            [c.r(), c.g(), c.b()]
+        })
+    }
+
     fn color(self, value: u8) -> Color32 {
         match self {
             Self::Gray => Color32::from_gray(value),
@@ -56,6 +98,75 @@ impl Lut {
             Self::Magenta => Color32::from_rgb(value, 0, value),
             Self::Yellow => Color32::from_rgb(value, value, 0),
         }
+    }
+}
+
+/// Return the 256-entry RGB lookup table for any built-in `LutId`.
+#[allow(dead_code)]
+pub fn table_from_lut_id(id: LutId) -> [[u8; 3]; 256] {
+    lut_table(id)
+}
+
+/// General LUT specification supporting all 26 `LutId`s and arbitrary imported `.lut` tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(clippy::large_enum_variant, dead_code)]
+pub enum CanvasLut {
+    Builtin(LutId),
+    Custom([[u8; 3]; 256]),
+}
+
+impl Default for CanvasLut {
+    fn default() -> Self {
+        Self::Builtin(LutId::Grays)
+    }
+}
+
+#[allow(dead_code)]
+impl CanvasLut {
+    pub fn from_lut_id(id: LutId) -> Self {
+        Self::Builtin(id)
+    }
+
+    pub fn from_lut(lut: Lut) -> Self {
+        Self::Builtin(lut.to_lut_id())
+    }
+
+    pub fn custom(table: [[u8; 3]; 256]) -> Self {
+        Self::Custom(table)
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    pub fn to_table(&self) -> [[u8; 3]; 256] {
+        match self {
+            Self::Builtin(id) => lut_table(*id),
+            Self::Custom(table) => *table,
+        }
+    }
+
+    pub fn color(&self, value: u8) -> Color32 {
+        let [r, g, b] = match self {
+            Self::Builtin(id) => lut_table(*id)[usize::from(value)],
+            Self::Custom(table) => table[usize::from(value)],
+        };
+        Color32::from_rgb(r, g, b)
+    }
+}
+
+impl From<Lut> for CanvasLut {
+    fn from(lut: Lut) -> Self {
+        Self::from_lut(lut)
+    }
+}
+
+impl From<LutId> for CanvasLut {
+    fn from(id: LutId) -> Self {
+        Self::from_lut_id(id)
+    }
+}
+
+impl From<[[u8; 3]; 256]> for CanvasLut {
+    fn from(table: [[u8; 3]; 256]) -> Self {
+        Self::Custom(table)
     }
 }
 
@@ -134,6 +245,9 @@ impl Contrast {
     }
 
     fn display_gray_u8(self, value: u16) -> u8 {
+        if self.white <= self.black {
+            return if value >= self.white { 255 } else { 0 };
+        }
         let span = u32::from(self.white - self.black);
         let offset = u32::from(value.clamp(self.black, self.white) - self.black);
         ((offset * 255 + span / 2) / span) as u8
@@ -146,10 +260,13 @@ impl Contrast {
 
     pub fn controls(&mut self, ui: &mut egui::Ui) -> bool {
         ui.horizontal(|ui| {
-            let black =
-                ui.add(egui::Slider::new(&mut self.black, 0..=self.white - 1).text("Black"));
-            let white =
-                ui.add(egui::Slider::new(&mut self.white, self.black + 1..=FULL).text("White"));
+            let black = ui.add(
+                egui::Slider::new(&mut self.black, 0..=self.white.saturating_sub(1)).text("Black"),
+            );
+            let white = ui.add(
+                egui::Slider::new(&mut self.white, self.black.saturating_add(1)..=FULL)
+                    .text("White"),
+            );
             let reset = ui.button("Reset contrast").clicked();
             if reset {
                 *self = Self::default();
@@ -163,12 +280,12 @@ impl Contrast {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DisplayKey {
     contrast: Contrast,
-    lut: Lut,
+    lut: CanvasLut,
     threshold: Option<(u64, u64)>,
 }
 
 impl DisplayKey {
-    fn new(contrast: Contrast, lut: Lut, threshold: Option<(f64, f64)>) -> Self {
+    fn new(contrast: Contrast, lut: CanvasLut, threshold: Option<(f64, f64)>) -> Self {
         Self {
             contrast,
             lut,
@@ -185,8 +302,17 @@ struct SmallDisplayCache {
 }
 
 impl SmallDisplayCache {
-    fn build(key: DisplayKey, contrast: Contrast, lut: Lut, threshold: Option<(f64, f64)>) -> Self {
-        let lut_palette = std::array::from_fn(|value| lut.color(value as u8));
+    fn build(
+        key: DisplayKey,
+        contrast: Contrast,
+        lut: CanvasLut,
+        threshold: Option<(f64, f64)>,
+    ) -> Self {
+        let table = lut.to_table();
+        let lut_palette = std::array::from_fn(|value| {
+            let [r, g, b] = table[value];
+            Color32::from_rgb(r, g, b)
+        });
         let rgb_u8 = std::array::from_fn(|value| contrast.display_gray_u8(value as u16));
         let mut u8_table = std::array::from_fn(|value| lut_palette[usize::from(rgb_u8[value])]);
         if let Some((low, high)) = threshold {
@@ -240,21 +366,29 @@ impl U16DisplayCache {
     ) {
         self.key = key;
         let (black, white) = contrast.levels();
-        let span = u32::from(white - black);
-        let half_span = span / 2;
-        let black_usize = usize::from(black);
-        let white_usize = usize::from(white);
-        self.table[..black_usize].fill(lut_palette[0]);
-        self.rgb_u8[..black_usize].fill(0);
-        for value in black..=white {
-            let offset = u32::from(value - black);
-            let gray = ((offset * 255 + half_span) / span) as u8;
-            self.rgb_u8[usize::from(value)] = gray;
-            self.table[usize::from(value)] = lut_palette[usize::from(gray)];
-        }
-        if white_usize < usize::from(FULL) {
-            self.table[white_usize + 1..].fill(lut_palette[255]);
-            self.rgb_u8[white_usize + 1..].fill(255);
+        if white <= black {
+            let split = usize::from(black);
+            self.table[..split].fill(lut_palette[0]);
+            self.rgb_u8[..split].fill(0);
+            self.table[split..].fill(lut_palette[255]);
+            self.rgb_u8[split..].fill(255);
+        } else {
+            let span = u32::from(white - black);
+            let half_span = span / 2;
+            let black_usize = usize::from(black);
+            let white_usize = usize::from(white);
+            self.table[..black_usize].fill(lut_palette[0]);
+            self.rgb_u8[..black_usize].fill(0);
+            for value in black..=white {
+                let offset = u32::from(value - black);
+                let gray = ((offset * 255 + half_span) / span) as u8;
+                self.rgb_u8[usize::from(value)] = gray;
+                self.table[usize::from(value)] = lut_palette[usize::from(gray)];
+            }
+            if white_usize < usize::from(FULL) {
+                self.table[white_usize + 1..].fill(lut_palette[255]);
+                self.rgb_u8[white_usize + 1..].fill(255);
+            }
         }
         if let Some((low, high)) = threshold
             && !low.is_nan()
@@ -282,10 +416,11 @@ impl DisplayCache {
     fn ensure(
         &mut self,
         contrast: Contrast,
-        lut: Lut,
+        lut: impl Into<CanvasLut>,
         threshold: Option<(f64, f64)>,
         needs_u16: bool,
     ) -> (&SmallDisplayCache, Option<&U16DisplayCache>) {
+        let lut = lut.into();
         let key = DisplayKey::new(contrast, lut, threshold);
         if self.small.as_ref().is_none_or(|cache| cache.key != key) {
             self.small = Some(SmallDisplayCache::build(key, contrast, lut, threshold));
@@ -437,6 +572,11 @@ impl Canvas {
 
     pub fn prepare_scale(&mut self, plane: &Plane, available: Vec2) {
         let size = vec2(plane.width() as f32, plane.height() as f32);
+        if size.x <= 0.0 || size.y <= 0.0 || available.x <= 0.0 || available.y <= 0.0 {
+            self.fit_scale = 0.0;
+            self.scale = 0.0;
+            return;
+        }
         let fit_scale = (available.x / size.x).min(available.y / size.y).max(0.0);
         self.fit_scale = fit_scale;
         if self.zoom == 0.0 {
@@ -458,11 +598,16 @@ impl Canvas {
         ctx: &egui::Context,
         plane: &Plane,
         contrast: Contrast,
-        lut: Lut,
+        lut: impl Into<CanvasLut>,
         threshold: Option<(f64, f64)>,
     ) {
         let size = [plane.width() as usize, plane.height() as usize];
-        let max_side = ctx.input(|input| input.max_texture_side);
+        if size[0] == 0 || size[1] == 0 {
+            self.tiles.clear();
+            self.tile_buffers.clear();
+            return;
+        }
+        let max_side = ctx.input(|input| input.max_texture_side).max(1);
         let float_range = plane_float_range(plane);
         let needs_u16 = matches!(
             plane.samples(),
@@ -495,10 +640,35 @@ impl Canvas {
         self.tile_buffers.truncate(tile_count);
     }
 
+    #[allow(dead_code)]
+    pub fn update_display_with_table(
+        &mut self,
+        ctx: &egui::Context,
+        plane: &Plane,
+        contrast: Contrast,
+        table: &[[u8; 3]; 256],
+        threshold: Option<(f64, f64)>,
+    ) {
+        self.update_display_with(ctx, plane, contrast, CanvasLut::Custom(*table), threshold);
+    }
+
+    #[cfg(test)]
     pub fn update_composite_display(
         &mut self,
         ctx: &egui::Context,
         channels: &[(&Plane, Contrast, Lut)],
+    ) {
+        let converted: Vec<(&Plane, Contrast, CanvasLut)> = channels
+            .iter()
+            .map(|&(plane, contrast, lut)| (plane, contrast, CanvasLut::from_lut(lut)))
+            .collect();
+        self.update_composite_display_luts(ctx, &converted);
+    }
+
+    pub fn update_composite_display_luts(
+        &mut self,
+        ctx: &egui::Context,
+        channels: &[(&Plane, Contrast, CanvasLut)],
     ) {
         let Some(&(first, _, _)) = channels.first() else {
             return;
@@ -508,7 +678,12 @@ impl Canvas {
             return;
         }
         let size = [first.width() as usize, first.height() as usize];
-        let max_side = ctx.input(|input| input.max_texture_side);
+        if size[0] == 0 || size[1] == 0 {
+            self.tiles.clear();
+            self.tile_buffers.clear();
+            return;
+        }
+        let max_side = ctx.input(|input| input.max_texture_side).max(1);
         let float_ranges: Vec<_> = channels
             .iter()
             .map(|&(plane, _, _)| plane_float_range(plane))
@@ -576,8 +751,13 @@ impl Canvas {
     }
 
     pub fn update_black_display(&mut self, ctx: &egui::Context, width: usize, height: usize) {
+        if width == 0 || height == 0 {
+            self.tiles.clear();
+            self.tile_buffers.clear();
+            return;
+        }
         let size = [width, height];
-        let max_side = ctx.input(|input| input.max_texture_side);
+        let max_side = ctx.input(|input| input.max_texture_side).max(1);
         let mut tile_count = 0;
         for (index, (_, [tile_w, tile_h])) in tiles(size, max_side).enumerate() {
             tile_count = index + 1;
@@ -615,7 +795,13 @@ impl Canvas {
         if self.rectangle_tool {
             response = response.on_hover_cursor(egui::CursorIcon::Crosshair);
         }
-        let fit_scale = (viewport.width() / size.x).min(viewport.height() / size.y);
+        let fit_scale = if size.x > 0.0 && size.y > 0.0 {
+            (viewport.width() / size.x)
+                .min(viewport.height() / size.y)
+                .max(0.0)
+        } else {
+            0.0
+        };
         self.fit_scale = fit_scale;
         if self.zoom == 0.0 {
             self.fit();
@@ -658,8 +844,10 @@ impl Canvas {
                 (scroll, input.zoom_delta())
             });
             self.zoom = (self.zoom * wheel.clamp(-4.0, 4.0).exp() * pinch).clamp(0.25, 128.0);
-            let offset = pointer - viewport.center();
-            self.pan = offset + (self.pan - offset) * (self.zoom * fit_scale / old_scale);
+            if old_scale > 0.0 {
+                let offset = pointer - viewport.center();
+                self.pan = offset + (self.pan - offset) * (self.zoom * fit_scale / old_scale);
+            }
         }
         if !self.rectangle_tool && (!self.edit_selection || self.pan_tool) {
             self.pan += response.drag_delta();
@@ -1104,9 +1292,16 @@ fn fill_tile_pixels<const BLEND: bool>(
                 |src, dst| {
                     for (d, &value) in dst.iter_mut().zip(src) {
                         let color = if let Some((low, high)) = threshold
+                            && !low.is_nan()
+                            && !high.is_nan()
+                            && value.is_finite()
                             && (low..=high).contains(&f64::from(value))
                         {
                             THRESHOLD_COLOR
+                        } else if value.is_nan() {
+                            lut_palette[0]
+                        } else if float_span <= 0.0 || !float_span.is_finite() {
+                            lut_palette[usize::from(contrast.display_gray_u8(0))]
                         } else {
                             let scaled = (f64::from(value) - float_min) / float_span;
                             let level = (scaled.clamp(0.0, 1.0) * f64::from(FULL)) as u16;
@@ -1280,18 +1475,19 @@ fn tiles(
     [width, height]: [usize; 2],
     max_side: usize,
 ) -> impl Iterator<Item = ([usize; 2], [usize; 2])> {
-    (0..height).step_by(max_side).flat_map(move |y| {
-        (0..width).step_by(max_side).map(move |x| {
-            (
-                [x, y],
-                [(width - x).min(max_side), (height - y).min(max_side)],
-            )
-        })
+    let side = max_side.max(1);
+    (0..height).step_by(side).flat_map(move |y| {
+        (0..width)
+            .step_by(side)
+            .map(move |x| ([x, y], [(width - x).min(side), (height - y).min(side)]))
     })
 }
 
 fn source_coordinate(image: Rect, size: Vec2, point: Pos2) -> Option<Position> {
-    if point.x < image.min.x
+    if size.x <= 0.0
+        || size.y <= 0.0
+        || !image.is_positive()
+        || point.x < image.min.x
         || point.x >= image.max.x
         || point.y < image.min.y
         || point.y >= image.max.y
@@ -1302,6 +1498,9 @@ fn source_coordinate(image: Rect, size: Vec2, point: Pos2) -> Option<Position> {
 }
 
 fn edge_pixel(image: Rect, size: Vec2, point: Pos2) -> Position {
+    if size.x <= 0.0 || size.y <= 0.0 || !image.is_positive() {
+        return (0, 0);
+    }
     let position =
         ((point - image.min) / image.size() * size).clamp(Vec2::ZERO, size - Vec2::splat(1.0));
     (position.x as u32, position.y as u32)
@@ -1316,55 +1515,73 @@ fn inclusive_pixels((start_x, start_y): Position, (end_x, end_y): Position) -> R
     }
 }
 
+#[cfg(test)]
 pub fn render_composite_plane_rgb8(
     width: u32,
     height: u32,
     channels: &[(&Plane, Contrast, Lut)],
 ) -> Plane {
-    let w = width as usize;
-    let h = height as usize;
+    let converted: Vec<(&Plane, Contrast, CanvasLut)> = channels
+        .iter()
+        .map(|&(plane, contrast, lut)| (plane, contrast, CanvasLut::from_lut(lut)))
+        .collect();
+    render_composite_plane_rgb8_luts(width, height, &converted)
+}
+
+#[allow(dead_code)]
+pub fn render_composite_plane_rgb8_luts(
+    width: u32,
+    height: u32,
+    channels: &[(&Plane, Contrast, CanvasLut)],
+) -> Plane {
+    let safe_w = width.max(1);
+    let safe_h = height.max(1);
+    let w = safe_w as usize;
+    let h = safe_h as usize;
     let mut pixels = vec![Color32::BLACK; w * h];
     let mut cache = DisplayCache::default();
-    for (index, &(plane, contrast, lut)) in channels.iter().enumerate() {
-        if plane.width() != width || plane.height() != height {
-            continue;
-        }
-        let float_range = plane_float_range(plane);
-        let needs_u16 = matches!(
-            plane.samples(),
-            Samples::Gray16(_) | Samples::Rgb16(_) | Samples::Rgba16(_)
-        );
-        let (small, u16_cache) = cache.ensure(contrast, lut, None, needs_u16);
-        if index == 0 {
-            fill_tile_pixels::<false>(
-                &mut pixels,
-                plane,
-                0,
-                0,
-                w,
-                h,
-                w,
-                contrast,
-                None,
-                float_range,
-                small,
-                u16_cache,
+    if width > 0 && height > 0 {
+        for (index, &(plane, contrast, lut)) in channels.iter().enumerate() {
+            if plane.width() != width || plane.height() != height {
+                continue;
+            }
+            let float_range = plane_float_range(plane);
+            let needs_u16 = matches!(
+                plane.samples(),
+                Samples::Gray16(_) | Samples::Rgb16(_) | Samples::Rgba16(_)
             );
-        } else {
-            fill_tile_pixels::<true>(
-                &mut pixels,
-                plane,
-                0,
-                0,
-                w,
-                h,
-                w,
-                contrast,
-                None,
-                float_range,
-                small,
-                u16_cache,
-            );
+            let (small, u16_cache) = cache.ensure(contrast, lut, None, needs_u16);
+            if index == 0 {
+                fill_tile_pixels::<false>(
+                    &mut pixels,
+                    plane,
+                    0,
+                    0,
+                    w,
+                    h,
+                    w,
+                    contrast,
+                    None,
+                    float_range,
+                    small,
+                    u16_cache,
+                );
+            } else {
+                fill_tile_pixels::<true>(
+                    &mut pixels,
+                    plane,
+                    0,
+                    0,
+                    w,
+                    h,
+                    w,
+                    contrast,
+                    None,
+                    float_range,
+                    small,
+                    u16_cache,
+                );
+            }
         }
     }
     let mut rgb = Vec::with_capacity(w * h * 3);
@@ -1373,7 +1590,702 @@ pub fn render_composite_plane_rgb8(
         rgb.push(color.g());
         rgb.push(color.b());
     }
-    Plane::from_samples(width, height, Samples::Rgb8(rgb)).expect("valid Rgb8 plane")
+    Plane::from_samples(safe_w, safe_h, Samples::Rgb8(rgb)).expect("valid Rgb8 plane")
+}
+
+/// Visual grid style for non-destructive canvas grid overlays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub enum CanvasGridStyle {
+    #[default]
+    Lines,
+    Crosses,
+    Points,
+    HorizontalLines,
+}
+
+/// Non-destructive vector/HUD overlay primitive rendered over a displayed image rectangle.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant, dead_code)]
+pub enum CanvasOverlayItem {
+    Roi {
+        selection: Selection,
+        stroke: [u8; 3],
+        width: u32,
+        fill: Option<[u8; 4]>,
+        label: Option<String>,
+    },
+    Text {
+        pos: [f64; 2],
+        text: String,
+        scale: u32,
+        color: [u8; 3],
+    },
+    Arrow {
+        start: [f64; 2],
+        end: [f64; 2],
+        width: u32,
+        head_size: f64,
+        color: [u8; 3],
+    },
+    ScaleBar {
+        options: ScaleBarOptions,
+        pixel_width: f64,
+        unit: String,
+    },
+    CalibrationBar {
+        min: f64,
+        max: f64,
+        location: Anchor,
+        lut: CanvasLut,
+    },
+    Grid {
+        style: CanvasGridStyle,
+        area_per_point: f64,
+        color: [u8; 3],
+    },
+}
+
+/// Render non-destructive overlays scaled cleanly from image coordinates `(0..img_w, 0..img_h)` to `rect`.
+#[allow(dead_code)]
+pub fn draw_canvas_overlays(
+    painter: &egui::Painter,
+    rect: Rect,
+    img_w: u32,
+    img_h: u32,
+    items: &[CanvasOverlayItem],
+    show_labels: bool,
+) {
+    if img_w == 0 || img_h == 0 || !rect.is_positive() || items.is_empty() {
+        return;
+    }
+    let sx = rect.width() / img_w as f32;
+    let sy = rect.height() / img_h as f32;
+    let uniform_scale = sx.min(sy);
+    let edge = |x: f64, y: f64| -> Pos2 { rect.min + vec2(x as f32 * sx, y as f32 * sy) };
+    let center = |[x, y]: Point| -> Pos2 { edge(f64::from(x) + 0.5, f64::from(y) + 0.5) };
+
+    for item in items {
+        match item {
+            CanvasOverlayItem::Roi {
+                selection,
+                stroke,
+                width,
+                fill,
+                label,
+            } => {
+                let stroke_color = Color32::from_rgb(stroke[0], stroke[1], stroke[2]);
+                let stroke_w = ((*width).max(1) as f32 * uniform_scale.clamp(0.75, 2.5)).max(1.0);
+                let line_stroke = Stroke::new(stroke_w, stroke_color);
+                let fill_color = fill
+                    .filter(|rgba| rgba[3] > 0)
+                    .map(|[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a));
+
+                draw_overlay_selection(
+                    painter,
+                    rect,
+                    selection,
+                    line_stroke,
+                    fill_color,
+                    show_labels,
+                    &edge,
+                    &center,
+                );
+
+                if show_labels
+                    && let Some(text) = label.as_deref()
+                    && !text.is_empty()
+                    && let Some(bounds) = selection.bounds()
+                {
+                    let anchor_pt = edge(f64::from(bounds.x0), f64::from(bounds.y0));
+                    draw_overlay_label_pill(painter, rect, anchor_pt, text, stroke_color);
+                }
+            }
+            CanvasOverlayItem::Text {
+                pos,
+                text,
+                scale,
+                color,
+            } => {
+                if !pos[0].is_finite() || !pos[1].is_finite() || text.is_empty() {
+                    continue;
+                }
+                let p = edge(pos[0], pos[1]);
+                let font_px =
+                    ((*scale).max(1) as f32 * 7.0 * uniform_scale.clamp(0.5, 4.0)).clamp(8.0, 96.0);
+                painter.text(
+                    p,
+                    Align2::LEFT_TOP,
+                    text,
+                    FontId::proportional(font_px),
+                    Color32::from_rgb(color[0], color[1], color[2]),
+                );
+            }
+            CanvasOverlayItem::Arrow {
+                start,
+                end,
+                width,
+                head_size,
+                color,
+            } => {
+                if !start[0].is_finite()
+                    || !start[1].is_finite()
+                    || !end[0].is_finite()
+                    || !end[1].is_finite()
+                {
+                    continue;
+                }
+                let p0 = edge(start[0], start[1]);
+                let p1 = edge(end[0], end[1]);
+                let col = Color32::from_rgb(color[0], color[1], color[2]);
+                let stroke_w = ((*width).max(1) as f32 * uniform_scale.clamp(0.5, 4.0)).max(1.0);
+                let delta = p1 - p0;
+                let len = delta.length();
+                if len < 1e-3 {
+                    painter.circle_filled(p0, (stroke_w * 0.6).max(1.5), col);
+                    continue;
+                }
+                if head_size.is_finite() && *head_size > 0.0 {
+                    let h_len = (*head_size as f32 * uniform_scale.max(0.25)).clamp(4.0, len);
+                    let dir = delta / len;
+                    let perp = vec2(-dir.y, dir.x);
+                    let base = p1 - dir * h_len;
+                    let h_half = (h_len * 0.45).max(stroke_w * 0.8);
+                    painter.line_segment([p0, base], Stroke::new(stroke_w, col));
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![p1, base + perp * h_half, base - perp * h_half],
+                        col,
+                        Stroke::NONE,
+                    ));
+                } else {
+                    painter.line_segment([p0, p1], Stroke::new(stroke_w, col));
+                }
+            }
+            CanvasOverlayItem::ScaleBar {
+                options,
+                pixel_width,
+                unit,
+            } => {
+                draw_overlay_scale_bar(painter, rect, img_w, sx, sy, options, *pixel_width, unit);
+            }
+            CanvasOverlayItem::CalibrationBar {
+                min,
+                max,
+                location,
+                lut,
+            } => {
+                draw_overlay_calibration_bar(painter, rect, *min, *max, *location, *lut);
+            }
+            CanvasOverlayItem::Grid {
+                style,
+                area_per_point,
+                color,
+            } => {
+                draw_overlay_grid(painter, rect, img_w, img_h, *style, *area_per_point, *color);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_overlay_selection(
+    painter: &egui::Painter,
+    rect: Rect,
+    selection: &Selection,
+    stroke: Stroke,
+    fill: Option<Color32>,
+    show_labels: bool,
+    edge: &dyn Fn(f64, f64) -> Pos2,
+    center: &dyn Fn(Point) -> Pos2,
+) {
+    match selection {
+        Selection::Rectangle(roi) => {
+            let r = Rect::from_min_max(
+                edge(f64::from(roi.x0), f64::from(roi.y0)),
+                edge(f64::from(roi.x1), f64::from(roi.y1)),
+            );
+            if let Some(fill_col) = fill {
+                painter.rect_filled(r, 0.0, fill_col);
+            }
+            painter.rect_stroke(r, 0.0, stroke, StrokeKind::Middle);
+        }
+        Selection::Ellipse(roi) => {
+            let bounds = Rect::from_min_max(
+                edge(f64::from(roi.x0), f64::from(roi.y0)),
+                edge(f64::from(roi.x1), f64::from(roi.y1)),
+            );
+            let pts: Vec<Pos2> = (0..64)
+                .map(|step| {
+                    let angle = step as f32 * std::f32::consts::TAU / 64.0;
+                    bounds.center() + vec2(angle.cos(), angle.sin()) * bounds.size() * 0.5
+                })
+                .collect();
+            if let Some(fill_col) = fill {
+                painter.add(egui::Shape::convex_polygon(
+                    pts.clone(),
+                    fill_col,
+                    Stroke::NONE,
+                ));
+            }
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        Selection::Polygon(points) | Selection::Freehand(points) => {
+            let pts: Vec<Pos2> = points
+                .iter()
+                .map(|&[x, y]| edge(f64::from(x), f64::from(y)))
+                .collect();
+            if pts.len() >= 3 {
+                if let Some(fill_col) = fill {
+                    fill_screen_polygon(painter, rect, &pts, fill_col);
+                }
+                painter.add(egui::Shape::closed_line(pts, stroke));
+            } else if pts.len() == 2 {
+                painter.line_segment([pts[0], pts[1]], stroke);
+            }
+        }
+        Selection::Line([a, b]) => {
+            painter.line_segment([center(*a), center(*b)], stroke);
+        }
+        Selection::Polyline(points) | Selection::Freeline(points) => {
+            if points.len() >= 2 {
+                painter.add(egui::Shape::line(
+                    points.iter().copied().map(center).collect(),
+                    stroke,
+                ));
+            }
+        }
+        Selection::Point(pt) => {
+            let p = center(*pt);
+            painter.line_segment([pos2(p.x - 5.0, p.y), pos2(p.x + 5.0, p.y)], stroke);
+            painter.line_segment([pos2(p.x, p.y - 5.0), pos2(p.x, p.y + 5.0)], stroke);
+        }
+        Selection::Angle(points) => {
+            let c0 = center(points[0]);
+            let c1 = center(points[1]);
+            let c2 = center(points[2]);
+            painter.line_segment([c1, c0], stroke);
+            painter.line_segment([c1, c2], stroke);
+            draw_angle_arc(painter, c0, c1, c2, stroke.color);
+            if show_labels {
+                let deg = Selection::angle_degrees(*points);
+                draw_overlay_label_pill(
+                    painter,
+                    rect,
+                    c1 + vec2(8.0, -18.0),
+                    &format!("angle={deg:.1}°"),
+                    stroke.color,
+                );
+            }
+        }
+        Selection::MultiPoint(points) => {
+            for (idx, &pt) in points.iter().enumerate() {
+                let p = center(pt);
+                painter.line_segment([pos2(p.x - 5.0, p.y), pos2(p.x + 5.0, p.y)], stroke);
+                painter.line_segment([pos2(p.x, p.y - 5.0), pos2(p.x, p.y + 5.0)], stroke);
+                if show_labels {
+                    painter.text(
+                        p + vec2(6.0, -8.0),
+                        Align2::LEFT_CENTER,
+                        format!("{}", idx + 1),
+                        FontId::proportional(11.0),
+                        stroke.color,
+                    );
+                }
+            }
+        }
+        Selection::Mask { bounds, mask } => {
+            let w = bounds.width() as usize;
+            let h = bounds.height() as usize;
+            if w == 0 || h == 0 || w.checked_mul(h) != Some(mask.len()) {
+                return;
+            }
+            if let Some(fill_col) = fill {
+                for ly in 0..h {
+                    let y = bounds.y0 + ly as u32;
+                    let mut lx = 0usize;
+                    while lx < w {
+                        if !mask[ly * w + lx] {
+                            lx += 1;
+                            continue;
+                        }
+                        let start = lx;
+                        while lx < w && mask[ly * w + lx] {
+                            lx += 1;
+                        }
+                        let r = Rect::from_min_max(
+                            edge(f64::from(bounds.x0 + start as u32), f64::from(y)),
+                            edge(f64::from(bounds.x0 + lx as u32), f64::from(y + 1)),
+                        );
+                        painter.rect_filled(r, 0.0, fill_col);
+                    }
+                }
+            }
+            for ly in 0..h {
+                let y = bounds.y0 + ly as u32;
+                for lx in 0..w {
+                    if !mask[ly * w + lx] {
+                        continue;
+                    }
+                    let x = bounds.x0 + lx as u32;
+                    if ly == 0 || !mask[(ly - 1) * w + lx] {
+                        painter.line_segment(
+                            [
+                                edge(f64::from(x), f64::from(y)),
+                                edge(f64::from(x + 1), f64::from(y)),
+                            ],
+                            stroke,
+                        );
+                    }
+                    if ly + 1 == h || !mask[(ly + 1) * w + lx] {
+                        painter.line_segment(
+                            [
+                                edge(f64::from(x), f64::from(y + 1)),
+                                edge(f64::from(x + 1), f64::from(y + 1)),
+                            ],
+                            stroke,
+                        );
+                    }
+                    if lx == 0 || !mask[ly * w + (lx - 1)] {
+                        painter.line_segment(
+                            [
+                                edge(f64::from(x), f64::from(y)),
+                                edge(f64::from(x), f64::from(y + 1)),
+                            ],
+                            stroke,
+                        );
+                    }
+                    if lx + 1 == w || !mask[ly * w + (lx + 1)] {
+                        painter.line_segment(
+                            [
+                                edge(f64::from(x + 1), f64::from(y)),
+                                edge(f64::from(x + 1), f64::from(y + 1)),
+                            ],
+                            stroke,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn fill_screen_polygon(painter: &egui::Painter, clip: Rect, pts: &[Pos2], fill: Color32) {
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in pts {
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    let y_start = min_y.max(clip.min.y).floor() as i32;
+    let y_end = max_y.min(clip.max.y).ceil() as i32;
+    if y_end < y_start {
+        return;
+    }
+    let span = (y_end - y_start + 1).max(1);
+    let step = ((span as f32) / 1024.0).ceil().max(1.0) as i32;
+    let mut intersections = Vec::new();
+    let mut y_i = y_start;
+    while y_i <= y_end {
+        let y = y_i as f32 + 0.5;
+        intersections.clear();
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            if (a.y > y) != (b.y > y) {
+                let x = a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y);
+                intersections.push(x);
+            }
+        }
+        intersections.sort_by(f32::total_cmp);
+        for pair in intersections.as_chunks::<2>().0 {
+            let x0 = pair[0].max(clip.min.x);
+            let x1 = pair[1].min(clip.max.x);
+            if x1 > x0 {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        pos2(x0, (y - 0.5 * step as f32).max(clip.min.y)),
+                        pos2(x1, (y + 0.5 * step as f32).min(clip.max.y)),
+                    ),
+                    0.0,
+                    fill,
+                );
+            }
+        }
+        y_i += step;
+    }
+}
+
+fn draw_angle_arc(painter: &egui::Painter, c0: Pos2, c1: Pos2, c2: Pos2, color: Color32) {
+    let v0 = c0 - c1;
+    let v2 = c2 - c1;
+    let len0 = v0.length();
+    let len2 = v2.length();
+    if len0 <= 2.0 || len2 <= 2.0 {
+        return;
+    }
+    let a0 = v0.y.atan2(v0.x);
+    let a2 = v2.y.atan2(v2.x);
+    let mut diff = (a2 - a0).rem_euclid(std::f32::consts::TAU);
+    if diff > std::f32::consts::PI {
+        diff -= std::f32::consts::TAU;
+    }
+    let radius = 18.0_f32.min(len0 * 0.45).min(len2 * 0.45);
+    if radius < 3.0 || diff.abs() < 1e-3 {
+        return;
+    }
+    let arc_pts: Vec<Pos2> = (0..=20)
+        .map(|step| {
+            let ang = a0 + diff * (step as f32 / 20.0);
+            c1 + vec2(ang.cos(), ang.sin()) * radius
+        })
+        .collect();
+    painter.add(egui::Shape::line(arc_pts, Stroke::new(1.2, color)));
+}
+
+fn draw_overlay_label_pill(
+    painter: &egui::Painter,
+    bounds: Rect,
+    pos: Pos2,
+    text: &str,
+    color: Color32,
+) {
+    let galley = painter.layout_no_wrap(text.to_owned(), FontId::proportional(11.5), color);
+    let pad = vec2(4.0, 2.0);
+    let pill_size = galley.size() + pad * 2.0;
+    let min_x = pos
+        .x
+        .clamp(bounds.min.x, (bounds.max.x - pill_size.x).max(bounds.min.x));
+    let min_y = pos
+        .y
+        .clamp(bounds.min.y, (bounds.max.y - pill_size.y).max(bounds.min.y));
+    let pill = Rect::from_min_size(pos2(min_x, min_y), pill_size);
+    painter.rect_filled(pill, 2.0, Color32::from_black_alpha(170));
+    painter.galley(pill.min + pad, galley, color);
+}
+
+fn format_overlay_float(val: f64) -> String {
+    if (val - val.round()).abs() < 1e-9 && val.abs() < 1e12 {
+        format!("{}", val.round() as i64)
+    } else {
+        let s = format!("{val:.3}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+fn anchor_screen_box(bounds: Rect, box_size: Vec2, anchor: Anchor) -> Rect {
+    let margin_x = 8.0_f32.min((bounds.width() - box_size.x).max(0.0) * 0.5);
+    let margin_y = 8.0_f32.min((bounds.height() - box_size.y).max(0.0) * 0.5);
+    let x = match anchor {
+        Anchor::TopLeft | Anchor::CenterLeft | Anchor::BottomLeft => bounds.min.x + margin_x,
+        Anchor::TopCenter | Anchor::Center | Anchor::BottomCenter => {
+            bounds.center().x - box_size.x * 0.5
+        }
+        Anchor::TopRight | Anchor::CenterRight | Anchor::BottomRight => {
+            (bounds.max.x - box_size.x - margin_x).max(bounds.min.x)
+        }
+    };
+    let y = match anchor {
+        Anchor::TopLeft | Anchor::TopCenter | Anchor::TopRight => bounds.min.y + margin_y,
+        Anchor::CenterLeft | Anchor::Center | Anchor::CenterRight => {
+            bounds.center().y - box_size.y * 0.5
+        }
+        Anchor::BottomLeft | Anchor::BottomCenter | Anchor::BottomRight => {
+            (bounds.max.y - box_size.y - margin_y).max(bounds.min.y)
+        }
+    };
+    Rect::from_min_size(pos2(x, y), box_size)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_overlay_scale_bar(
+    painter: &egui::Painter,
+    rect: Rect,
+    img_w: u32,
+    sx: f32,
+    sy: f32,
+    opts: &ScaleBarOptions,
+    pixel_width: f64,
+    unit: &str,
+) {
+    if !opts.width_units.is_finite()
+        || opts.width_units <= 0.0
+        || opts.height_px == 0
+        || !pixel_width.is_finite()
+        || pixel_width <= 0.0
+    {
+        return;
+    }
+    let bar_img_px = (opts.width_units / pixel_width).clamp(1.0, f64::from(img_w)) as f32;
+    let bar_w = (bar_img_px * sx).clamp(4.0, (rect.width() - 8.0).max(4.0));
+    let bar_h = ((opts.height_px as f32) * sy).clamp(2.0, (rect.height() - 8.0).max(2.0));
+    let fg = Color32::from_rgb(opts.color[0], opts.color[1], opts.color[2]);
+
+    let show_text = !opts.hide_text && opts.font_scale > 0;
+    let label = if show_text {
+        let num = format_overlay_float(opts.width_units);
+        if unit.trim().is_empty() {
+            num
+        } else {
+            format!("{num} {}", unit.trim())
+        }
+    } else {
+        String::new()
+    };
+    let font_px =
+        ((opts.font_scale.max(1) as f32) * 8.0 * sx.min(sy).clamp(0.6, 2.5)).clamp(9.0, 36.0);
+    let galley =
+        show_text.then(|| painter.layout_no_wrap(label, FontId::proportional(font_px), fg));
+    let text_size = galley.as_ref().map_or(Vec2::ZERO, |g| g.size());
+    let gap = if show_text { 3.0 } else { 0.0 };
+    let pad = if opts.bg_color.is_some() { 5.0 } else { 0.0 };
+    let content_w = bar_w.max(text_size.x);
+    let content_h = bar_h + if show_text { gap + text_size.y } else { 0.0 };
+    let box_rect = anchor_screen_box(
+        rect,
+        vec2(content_w + pad * 2.0, content_h + pad * 2.0),
+        opts.location,
+    );
+
+    if let Some([r, g, b]) = opts.bg_color {
+        painter.rect_filled(box_rect, 2.0, Color32::from_rgb(r, g, b));
+    }
+    let bar_x = box_rect.center().x - bar_w * 0.5;
+    let bar_y = box_rect.min.y + pad;
+    painter.rect_filled(
+        Rect::from_min_size(pos2(bar_x, bar_y), vec2(bar_w, bar_h)),
+        0.0,
+        fg,
+    );
+    if let Some(galley) = galley {
+        let text_x = box_rect.center().x - text_size.x * 0.5;
+        let text_y = bar_y + bar_h + gap;
+        painter.galley(pos2(text_x, text_y), galley, fg);
+    }
+}
+
+fn draw_overlay_calibration_bar(
+    painter: &egui::Painter,
+    rect: Rect,
+    min: f64,
+    max: f64,
+    location: Anchor,
+    lut: CanvasLut,
+) {
+    if !min.is_finite() || !max.is_finite() || rect.width() < 20.0 || rect.height() < 24.0 {
+        return;
+    }
+    let bar_h = (rect.height() * 0.55)
+        .clamp(24.0, 200.0)
+        .min(rect.height() - 12.0);
+    let bar_w = (rect.width() * 0.05).clamp(10.0, 20.0);
+    let font = FontId::proportional(10.5);
+    let max_galley =
+        painter.layout_no_wrap(format_overlay_float(max), font.clone(), Color32::WHITE);
+    let min_galley = painter.layout_no_wrap(format_overlay_float(min), font, Color32::WHITE);
+    let label_w = max_galley.size().x.max(min_galley.size().x);
+    let pad = 4.0;
+    let box_w = bar_w + 5.0 + label_w + pad * 2.0;
+    let box_h = bar_h + pad * 2.0;
+    let box_rect = anchor_screen_box(rect, vec2(box_w, box_h), location);
+
+    painter.rect_filled(box_rect, 2.0, Color32::from_black_alpha(200));
+    let bar_x = box_rect.min.x + pad;
+    let bar_y = box_rect.min.y + pad;
+    let table = lut.to_table();
+    let bands = 64usize;
+    let band_h = bar_h / bands as f32;
+    for band in 0..bands {
+        let lut_idx = ((bands - 1 - band) * 255) / (bands - 1);
+        let [r, g, b] = table[lut_idx];
+        let y0 = bar_y + band as f32 * band_h;
+        let y1 = (y0 + band_h + 0.5).min(bar_y + bar_h);
+        painter.rect_filled(
+            Rect::from_min_max(pos2(bar_x, y0), pos2(bar_x + bar_w, y1)),
+            0.0,
+            Color32::from_rgb(r, g, b),
+        );
+    }
+    painter.rect_stroke(
+        Rect::from_min_size(pos2(bar_x, bar_y), vec2(bar_w, bar_h)),
+        0.0,
+        Stroke::new(1.0, Color32::from_gray(200)),
+        StrokeKind::Inside,
+    );
+    let label_x = bar_x + bar_w + 5.0;
+    let min_y = (bar_y + bar_h - min_galley.size().y).max(bar_y);
+    painter.galley(pos2(label_x, bar_y), max_galley, Color32::WHITE);
+    painter.galley(pos2(label_x, min_y), min_galley, Color32::WHITE);
+}
+
+fn draw_overlay_grid(
+    painter: &egui::Painter,
+    rect: Rect,
+    img_w: u32,
+    img_h: u32,
+    style: CanvasGridStyle,
+    area_per_point: f64,
+    color: [u8; 3],
+) {
+    if !area_per_point.is_finite() || area_per_point <= 0.0 {
+        return;
+    }
+    let sx = rect.width() / img_w as f32;
+    let sy = rect.height() / img_h as f32;
+    let min_step_for_cap = (img_w as f32 / 160.0).max(img_h as f32 / 160.0).max(2.0);
+    let step_img = (area_per_point.sqrt() as f32).max(min_step_for_cap);
+    let col = Color32::from_rgb(color[0], color[1], color[2]);
+    let stroke = Stroke::new(1.0, col);
+
+    let mut ys = Vec::new();
+    let mut y = step_img * 0.5;
+    while y < img_h as f32 {
+        ys.push(rect.min.y + y * sy);
+        y += step_img;
+    }
+    let mut xs = Vec::new();
+    let mut x = step_img * 0.5;
+    while x < img_w as f32 {
+        xs.push(rect.min.x + x * sx);
+        x += step_img;
+    }
+
+    match style {
+        CanvasGridStyle::Lines => {
+            for &sx_pos in &xs {
+                painter.line_segment([pos2(sx_pos, rect.min.y), pos2(sx_pos, rect.max.y)], stroke);
+            }
+            for &sy_pos in &ys {
+                painter.line_segment([pos2(rect.min.x, sy_pos), pos2(rect.max.x, sy_pos)], stroke);
+            }
+        }
+        CanvasGridStyle::HorizontalLines => {
+            for &sy_pos in &ys {
+                painter.line_segment([pos2(rect.min.x, sy_pos), pos2(rect.max.x, sy_pos)], stroke);
+            }
+        }
+        CanvasGridStyle::Crosses => {
+            let arm = 4.0;
+            for &sy_pos in &ys {
+                for &sx_pos in &xs {
+                    painter.line_segment(
+                        [pos2(sx_pos - arm, sy_pos), pos2(sx_pos + arm, sy_pos)],
+                        stroke,
+                    );
+                    painter.line_segment(
+                        [pos2(sx_pos, sy_pos - arm), pos2(sx_pos, sy_pos + arm)],
+                        stroke,
+                    );
+                }
+            }
+        }
+        CanvasGridStyle::Points => {
+            for &sy_pos in &ys {
+                for &sx_pos in &xs {
+                    painter.circle_filled(pos2(sx_pos, sy_pos), 2.0, col);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1795,5 +2707,216 @@ mod tests {
         let black = render_composite_plane_rgb8(4, 3, &[]);
         assert!(matches!(black.sample(0, 0), Some(Pixel::Rgb([0, 0, 0]))));
         ctx.tex_manager().write().take_delta().clear();
+    }
+
+    #[test]
+    fn custom_26_lut_ids_and_imported_tables_map_in_canvas_and_composite() {
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas::default();
+        let plane = Plane::from_samples(2, 1, Samples::Gray8(vec![0, 255])).unwrap();
+        let contrast = Contrast::from_levels(0, 255);
+
+        // All 26 LutIds map cleanly through CanvasLut and table_from_lut_id
+        for &id in LutId::ALL {
+            let expected = table_from_lut_id(id);
+            let lut = CanvasLut::from_lut_id(id);
+            assert_eq!(lut.to_table(), expected);
+            assert_eq!(
+                lut.color(0),
+                Color32::from_rgb(expected[0][0], expected[0][1], expected[0][2])
+            );
+            canvas.update_display_with(&ctx, &plane, contrast, lut, None);
+            assert_eq!(
+                canvas.tile_buffers[0].pixels[0],
+                Color32::from_rgb(expected[0][0], expected[0][1], expected[0][2])
+            );
+            assert_eq!(
+                canvas.tile_buffers[0].pixels[1],
+                Color32::from_rgb(expected[255][0], expected[255][1], expected[255][2])
+            );
+            ctx.tex_manager().write().take_delta().clear();
+        }
+
+        // Legacy Fire matches LutId::Fire table
+        assert_eq!(Lut::Fire.to_table(), table_from_lut_id(LutId::Fire));
+        assert_eq!(Lut::try_from_lut_id(LutId::Viridis), None);
+        assert_eq!(Lut::try_from_lut_id(LutId::Cyan), Some(Lut::Cyan));
+
+        // Arbitrary custom .lut table works directly in Canvas and render_composite_plane_rgb8_luts
+        let mut custom = [[0u8; 3]; 256];
+        custom[100] = [12, 34, 56];
+        custom[200] = [200, 150, 100];
+        let p_custom = Plane::from_samples(2, 1, Samples::Gray8(vec![100, 200])).unwrap();
+        canvas.update_display_with_table(&ctx, &p_custom, contrast, &custom, None);
+        assert_eq!(
+            canvas.tile_buffers[0].pixels,
+            vec![
+                Color32::from_rgb(12, 34, 56),
+                Color32::from_rgb(200, 150, 100),
+            ]
+        );
+        ctx.tex_manager().write().take_delta().clear();
+
+        let p_viridis = Plane::blank(2, 1, imagejrs_core::PixelType::Gray8, 255).unwrap();
+        let viridis_top = table_from_lut_id(LutId::Viridis)[255];
+        let mut custom2 = [[0u8; 3]; 256];
+        custom2[255] = [1, 2, 3];
+        let flattened = render_composite_plane_rgb8_luts(
+            2,
+            1,
+            &[
+                (&p_viridis, contrast, CanvasLut::from_lut_id(LutId::Viridis)),
+                (&p_viridis, contrast, CanvasLut::custom(custom2)),
+            ],
+        );
+        assert!(matches!(
+            flattened.sample(0, 0),
+            Some(Pixel::Rgb([r, g, b]))
+                if [r, g, b]
+                    == [
+                        viridis_top[0].saturating_add(1),
+                        viridis_top[1].saturating_add(2),
+                        viridis_top[2].saturating_add(3),
+                    ]
+        ));
+
+        // Gray32 with NaN does not panic or taint finite neighbors
+        let f32_plane = Plane::from_samples(2, 1, Samples::Gray32(vec![f32::NAN, 10.0])).unwrap();
+        canvas.update_display_with(&ctx, &f32_plane, Contrast::default(), LutId::Turbo, None);
+        assert_eq!(canvas.tile_buffers[0].pixels.len(), 2);
+        drop(canvas);
+        ctx.tex_manager().write().take_delta().clear();
+    }
+
+    #[test]
+    fn draw_canvas_overlays_maps_coordinates_and_handles_all_primitives() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(20.0, 10.0), vec2(200.0, 100.0));
+        let items = vec![
+            CanvasOverlayItem::Roi {
+                selection: Selection::Rectangle(RectRoi {
+                    x0: 10,
+                    y0: 5,
+                    x1: 30,
+                    y1: 25,
+                }),
+                stroke: [255, 255, 0],
+                width: 2,
+                fill: Some([255, 0, 0, 64]),
+                label: Some("cell-1".into()),
+            },
+            CanvasOverlayItem::Roi {
+                selection: Selection::Polygon(vec![[10, 10], [50, 10], [30, 40], [20, 20]]),
+                stroke: [0, 255, 0],
+                width: 1,
+                fill: Some([0, 255, 0, 40]),
+                label: None,
+            },
+            CanvasOverlayItem::Roi {
+                selection: Selection::Mask {
+                    bounds: RectRoi {
+                        x0: 40,
+                        y0: 10,
+                        x1: 42,
+                        y1: 12,
+                    },
+                    mask: vec![true, false, true, true],
+                },
+                stroke: [0, 200, 255],
+                width: 1,
+                fill: Some([0, 200, 255, 80]),
+                label: None,
+            },
+            CanvasOverlayItem::Roi {
+                selection: Selection::Angle([[10, 10], [20, 20], [35, 20]]),
+                stroke: [255, 180, 0],
+                width: 1,
+                fill: None,
+                label: None,
+            },
+            CanvasOverlayItem::Roi {
+                selection: Selection::MultiPoint(vec![[15, 15], [25, 25]]),
+                stroke: [255, 255, 255],
+                width: 1,
+                fill: None,
+                label: None,
+            },
+            CanvasOverlayItem::Text {
+                pos: [12.0, 8.0],
+                text: "Nucleus".into(),
+                scale: 2,
+                color: [255, 255, 255],
+            },
+            CanvasOverlayItem::Arrow {
+                start: [5.0, 5.0],
+                end: [50.0, 30.0],
+                width: 2,
+                head_size: 8.0,
+                color: [255, 80, 80],
+            },
+            CanvasOverlayItem::ScaleBar {
+                options: ScaleBarOptions {
+                    width_units: 20.0,
+                    height_px: 4,
+                    font_scale: 1,
+                    color: [255, 255, 255],
+                    bg_color: Some([0, 0, 0]),
+                    location: Anchor::BottomRight,
+                    hide_text: false,
+                },
+                pixel_width: 0.5,
+                unit: "um".into(),
+            },
+            CanvasOverlayItem::CalibrationBar {
+                min: 0.0,
+                max: 4095.0,
+                location: Anchor::TopRight,
+                lut: CanvasLut::from_lut_id(LutId::Viridis),
+            },
+            CanvasOverlayItem::Grid {
+                style: CanvasGridStyle::Crosses,
+                area_per_point: 400.0,
+                color: [0, 255, 255],
+            },
+            CanvasOverlayItem::Grid {
+                style: CanvasGridStyle::Lines,
+                area_per_point: 400.0,
+                color: [0, 128, 255],
+            },
+            CanvasOverlayItem::Grid {
+                style: CanvasGridStyle::Points,
+                area_per_point: 400.0,
+                color: [255, 0, 255],
+            },
+            CanvasOverlayItem::Grid {
+                style: CanvasGridStyle::HorizontalLines,
+                area_per_point: 400.0,
+                color: [128, 255, 0],
+            },
+        ];
+
+        let mut full = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let painter = ui.painter_at(rect);
+                draw_canvas_overlays(&painter, rect, 100, 50, &items, true);
+                // Guard zero dimensions cleanly without painting
+                draw_canvas_overlays(&painter, rect, 0, 50, &items, true);
+            },
+        );
+        // Verify scaled rectangle ROI coordinates: (10..30)/100 * 200 + 20 = 40..80, (5..25)/50 * 100 + 10 = 20..60
+        let has_scaled_rect = full.shapes.iter().any(|clipped| {
+            let b = clipped.shape.visual_bounding_rect();
+            (b.min.x - 40.0).abs() < 1.5
+                && (b.min.y - 20.0).abs() < 1.5
+                && (b.max.x - 80.0).abs() < 1.5
+                && (b.max.y - 60.0).abs() < 1.5
+        });
+        assert!(has_scaled_rect);
+        assert!(full.shapes.len() > 20);
+        full.textures_delta.clear();
     }
 }

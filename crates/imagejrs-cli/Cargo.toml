@@ -3,6 +3,7 @@ name = "imagejrs-cli"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
+license.workspace = true
 description = "Headless ImageJRS batch replay and ROI measurement"
 
 [dependencies]

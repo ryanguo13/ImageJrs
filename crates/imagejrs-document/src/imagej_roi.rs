@@ -141,11 +141,37 @@ fn decode(bytes: &[u8], fallback: &str) -> io::Result<ImagejRoi> {
         4 => Selection::Freeline(coords(2)?),
         5 => Selection::Polyline(coords(2)?),
         7 => Selection::Freehand(coords(3)?),
-        10 if count == 1 => Selection::Point(if options & 128 == 0 {
-            point(bytes, origin, 1, 0)?
-        } else {
-            [float_coordinate(bytes, 68)?, float_coordinate(bytes, 72)?]
-        }),
+        9 => {
+            if count != 3 {
+                return Err(invalid("angle ROI needs three coordinates"));
+            }
+            let pts = coords(3)?;
+            Selection::Angle([pts[0], pts[1], pts[2]])
+        }
+        10 => {
+            if count == 0 {
+                return Err(invalid("point ROI needs at least one coordinate"));
+            }
+            let pts = if options & 128 == 0 {
+                (0..count)
+                    .map(|index| point(bytes, origin, count, index))
+                    .collect::<io::Result<Vec<_>>>()?
+            } else {
+                (0..count)
+                    .map(|index| {
+                        Ok([
+                            float_coordinate(bytes, 64 + count * 4 + index * 4)?,
+                            float_coordinate(bytes, 64 + count * 8 + index * 4)?,
+                        ])
+                    })
+                    .collect::<io::Result<Vec<_>>>()?
+            };
+            if pts.len() == 1 {
+                Selection::Point(pts[0])
+            } else {
+                Selection::MultiPoint(pts)
+            }
+        }
         _ => return Err(invalid("unsupported ImageJ ROI type")),
     };
     let mut position = [0, word(bytes, 56)?, 0];
@@ -223,6 +249,19 @@ fn encode(roi: &ImagejRoi) -> io::Result<Vec<u8>> {
             (4, points)
         }
         Selection::Point(point) => (10, std::slice::from_ref(point)),
+        Selection::Angle(points) => (9, points.as_slice()),
+        Selection::MultiPoint(points) => {
+            if points.is_empty() {
+                return Err(invalid("multipoint ROI needs at least one point"));
+            }
+            (10, points.as_slice())
+        }
+        Selection::Mask { .. } => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "mask selections cannot be serialized as ImageJ ROI files",
+            ));
+        }
     };
     let count = u16::try_from(points.len()).map_err(|_| invalid("ROI has too many vertices"))?;
     let name: Vec<_> = roi.name.encode_utf16().collect();
@@ -305,4 +344,61 @@ fn field<const N: usize>(bytes: &[u8], offset: usize) -> io::Result<[u8; N]> {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn angle_and_multipoint_round_trip_and_mask_returns_unsupported() {
+        let angle = ImagejRoi {
+            name: "angle-1".into(),
+            selection: Selection::Angle([[10, 5], [2, 5], [2, 15]]),
+            position: [1, 2, 3],
+        };
+        let encoded_angle = encode(&angle).unwrap();
+        assert_eq!(encoded_angle[6], 9);
+        let decoded_angle = decode(&encoded_angle, "fallback.roi").unwrap();
+        assert_eq!(decoded_angle.name, angle.name);
+        assert_eq!(decoded_angle.selection, angle.selection);
+        assert_eq!(decoded_angle.position, angle.position);
+
+        let mp = ImagejRoi {
+            name: "points-1".into(),
+            selection: Selection::MultiPoint(vec![[3, 4], [12, 8], [7, 19]]),
+            position: [0, 3, 0],
+        };
+        let encoded_mp = encode(&mp).unwrap();
+        assert_eq!(encoded_mp[6], 10);
+        let decoded_mp = decode(&encoded_mp, "fallback.roi").unwrap();
+        assert_eq!(decoded_mp.name, mp.name);
+        assert_eq!(decoded_mp.selection, mp.selection);
+        assert_eq!(decoded_mp.position, mp.position);
+
+        let mask = ImagejRoi {
+            name: "mask-1".into(),
+            selection: Selection::Mask {
+                bounds: RectRoi {
+                    x0: 0,
+                    y0: 0,
+                    x1: 2,
+                    y1: 2,
+                },
+                mask: vec![true, false, false, true],
+            },
+            position: [0, 0, 0],
+        };
+        let err = encode(&mask).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+        // Corrupt angle count != 3 and point count == 0
+        let mut bad_angle = encoded_angle.clone();
+        bad_angle[16..18].copy_from_slice(&2u16.to_be_bytes());
+        assert!(decode(&bad_angle, "bad.roi").is_err());
+
+        let mut bad_mp = encoded_mp.clone();
+        bad_mp[16..18].copy_from_slice(&0u16.to_be_bytes());
+        assert!(decode(&bad_mp, "bad.roi").is_err());
+    }
 }
