@@ -563,53 +563,68 @@ mod tests {
             auto_threshold(&bimodal, AutoThresholdMethod::Triangle, None).unwrap(),
             (33.0, 255.0)
         );
-
-        // 2. gray8.tif
-        let gray8 = open_image(&repo_path("target/fiji-r2/fixtures/gray8.tif"))
-            .unwrap()
-            .planes()[0]
-            .clone();
-        assert_eq!(
-            auto_threshold(&gray8, AutoThresholdMethod::Default, None).unwrap(),
-            (52.0, 255.0)
-        );
-        assert_eq!(
-            auto_threshold(&gray8, AutoThresholdMethod::Otsu, None).unwrap(),
-            (65.0, 255.0)
-        );
-        assert_eq!(
-            auto_threshold(&gray8, AutoThresholdMethod::Triangle, None).unwrap(),
-            (8.0, 255.0)
-        );
-
-        // 3. two-particles.tif (16-bit)
-        let two_particles = open_image(&repo_path("target/fiji-r2/fixtures/two-particles.tif"))
-            .unwrap()
-            .planes()[0]
-            .clone();
-        assert_eq!(
-            auto_threshold(&two_particles, AutoThresholdMethod::Default, None).unwrap(),
-            (106.0, 65535.0)
-        );
-        assert_eq!(
-            auto_threshold(&two_particles, AutoThresholdMethod::Otsu, None).unwrap(),
-            (1.0, 65535.0)
-        );
-        assert_eq!(
-            auto_threshold(&two_particles, AutoThresholdMethod::Triangle, None).unwrap(),
-            (2.0, 65535.0)
-        );
-
-        // Verify Mask integration isolates the two particles (236 foreground pixels).
-        let (low, high) =
-            auto_threshold(&two_particles, AutoThresholdMethod::Default, None).unwrap();
-        let masked = two_particles
-            .process(Operation::Mask { low, high }, None)
+        let (bimodal_low, bimodal_high) =
+            auto_threshold(&bimodal, AutoThresholdMethod::Default, None).unwrap();
+        let bimodal_masked = bimodal
+            .process(
+                Operation::Mask {
+                    low: bimodal_low,
+                    high: bimodal_high,
+                },
+                None,
+            )
             .unwrap();
-        let fg_count = masked.intensities().filter(|&v| v == 255.0).count();
-        assert_eq!(fg_count, 236);
+        assert_eq!(
+            bimodal_masked.intensities().filter(|&v| v == 255.0).count(),
+            16
+        );
 
-        // 4. calibration-slide-16bit.tif
+        // 2. gray8.tif (optional local Fiji fixture)
+        let gray8_path = repo_path("target/fiji-r2/fixtures/gray8.tif");
+        if gray8_path.is_file() {
+            let gray8 = open_image(&gray8_path).unwrap().planes()[0].clone();
+            assert_eq!(
+                auto_threshold(&gray8, AutoThresholdMethod::Default, None).unwrap(),
+                (52.0, 255.0)
+            );
+            assert_eq!(
+                auto_threshold(&gray8, AutoThresholdMethod::Otsu, None).unwrap(),
+                (65.0, 255.0)
+            );
+            assert_eq!(
+                auto_threshold(&gray8, AutoThresholdMethod::Triangle, None).unwrap(),
+                (8.0, 255.0)
+            );
+        }
+
+        // 3. two-particles.tif (16-bit, optional local Fiji fixture)
+        let two_particles_path = repo_path("target/fiji-r2/fixtures/two-particles.tif");
+        if two_particles_path.is_file() {
+            let two_particles = open_image(&two_particles_path).unwrap().planes()[0].clone();
+            assert_eq!(
+                auto_threshold(&two_particles, AutoThresholdMethod::Default, None).unwrap(),
+                (106.0, 65535.0)
+            );
+            assert_eq!(
+                auto_threshold(&two_particles, AutoThresholdMethod::Otsu, None).unwrap(),
+                (1.0, 65535.0)
+            );
+            assert_eq!(
+                auto_threshold(&two_particles, AutoThresholdMethod::Triangle, None).unwrap(),
+                (2.0, 65535.0)
+            );
+
+            // Verify Mask integration isolates the two particles (236 foreground pixels).
+            let (low, high) =
+                auto_threshold(&two_particles, AutoThresholdMethod::Default, None).unwrap();
+            let masked = two_particles
+                .process(Operation::Mask { low, high }, None)
+                .unwrap();
+            let fg_count = masked.intensities().filter(|&v| v == 255.0).count();
+            assert_eq!(fg_count, 236);
+        }
+
+        // 4. calibration-slide-16bit.tif (committed testdata fixture)
         let cal_slide = open_image(&repo_path("testdata/calibration-slide-16bit.tif"))
             .unwrap()
             .planes()[0]
@@ -627,23 +642,23 @@ mod tests {
             (1028.0, 65535.0)
         );
 
-        // 5. t1-layer-65.tif
-        let t1_65 = open_image(&repo_path("target/fiji-r2/fixtures/t1-layer-65.tif"))
-            .unwrap()
-            .planes()[0]
-            .clone();
-        assert_eq!(
-            auto_threshold(&t1_65, AutoThresholdMethod::Default, None).unwrap(),
-            (184.0, 65535.0)
-        );
-        assert_eq!(
-            auto_threshold(&t1_65, AutoThresholdMethod::Otsu, None).unwrap(),
-            (131.0, 65535.0)
-        );
-        assert_eq!(
-            auto_threshold(&t1_65, AutoThresholdMethod::Triangle, None).unwrap(),
-            (8.0, 65535.0)
-        );
+        // 5. t1-layer-65.tif (optional local Fiji fixture)
+        let t1_65_path = repo_path("target/fiji-r2/fixtures/t1-layer-65.tif");
+        if t1_65_path.is_file() {
+            let t1_65 = open_image(&t1_65_path).unwrap().planes()[0].clone();
+            assert_eq!(
+                auto_threshold(&t1_65, AutoThresholdMethod::Default, None).unwrap(),
+                (184.0, 65535.0)
+            );
+            assert_eq!(
+                auto_threshold(&t1_65, AutoThresholdMethod::Otsu, None).unwrap(),
+                (131.0, 65535.0)
+            );
+            assert_eq!(
+                auto_threshold(&t1_65, AutoThresholdMethod::Triangle, None).unwrap(),
+                (8.0, 65535.0)
+            );
+        }
     }
 
     #[test]
