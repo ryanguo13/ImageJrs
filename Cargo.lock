@@ -1426,7 +1426,7 @@ dependencies = [
 
 [[package]]
 name = "imagejrs-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "imagejrs-core",
  "imagejrs-document",
@@ -1438,7 +1438,7 @@ dependencies = [
 
 [[package]]
 name = "imagejrs-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "image",
  "tiff",
@@ -1446,7 +1446,7 @@ dependencies = [
 
 [[package]]
 name = "imagejrs-document"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "csv",
  "imagejrs-core",
@@ -1460,7 +1460,7 @@ dependencies = [
 
 [[package]]
 name = "imagejrs-extensions"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "imagejrs-core",
  "serde",
@@ -1470,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "imagejrs-viewer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "imagejrs-core",
